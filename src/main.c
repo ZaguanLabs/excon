@@ -21,6 +21,7 @@
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,11 +51,12 @@ struct app {
     struct libseat *seat;
     struct udev *udev;
     struct udev_monitor *monitor;
-    int poll_fd, signals, rows, cols, pixels;
-    bool text, enabled, active, failed, done, dirty, writing, paused_read, profile;
+    int poll_fd, signals, rows, cols, pixels, exit_code;
+    bool text, enabled, active, failed, done, dirty, writing, paused_read, profile, has_exit_code;
     int64_t next_frame, sync_end, flip_end, stall, switching;
     struct prof prof;
     char shell[PATH_MAX];
+    char **run_argv;
     const char *stage;
 };
 
@@ -359,12 +361,14 @@ static bool acquire(struct app *a)
         return false;
     a->stage = "interactive PTY";
     if (a->pty.fd < 0) {
-        if (!mc_pty_open(&a->pty, a->shell, a->rows, a->cols, !a->text) ||
-            !listen_fd(a, a->pty.fd, CHILD))
+        bool opened = a->run_argv ? mc_pty_open_argv(&a->pty, a->shell, a->run_argv, a->rows,
+                                                     a->cols, !a->text)
+                                  : mc_pty_open(&a->pty, a->shell, a->rows, a->cols, !a->text);
+        if (!opened || !listen_fd(a, a->pty.fd, CHILD))
             return false;
-        /* Lock down the parent parser/renderer after spawning the child shell so
+        /* Lock down the parent parser/renderer after spawning the child so
          * Excon itself can never gain privileges via exec, while the user's
-         * interactive shell still functions normally. */
+         * session still functions normally. */
         if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
             return false;
     } else if (!mc_term_focus(a->term, true))
@@ -657,7 +661,16 @@ static bool finish(struct app *a)
         a->stage = "VT restoration";
         a->failed = true;
     }
-    mc_pty_close(&a->pty);
+    int child_status = 0;
+    if (mc_pty_close_status(&a->pty, &child_status)) {
+        if (WIFEXITED(child_status)) {
+            a->exit_code = WEXITSTATUS(child_status);
+            a->has_exit_code = true;
+        } else if (WIFSIGNALED(child_status)) {
+            a->exit_code = 128 + WTERMSIG(child_status);
+            a->has_exit_code = true;
+        }
+    }
     if (a->signals >= 0)
         close(a->signals);
     if (a->poll_fd >= 0)
@@ -735,6 +748,69 @@ static int outputs(void)
     return count;
 }
 
+static bool executable_file(const char *path)
+{
+    struct stat st;
+    return path && *path == '/' && stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           access(path, X_OK) == 0;
+}
+
+static bool resolve_command(const char *cmd, char out[PATH_MAX])
+{
+    if (!cmd || !*cmd || !strcmp(cmd, ".") || !strcmp(cmd, ".."))
+        return false;
+    if (strchr(cmd, '/')) {
+        if (*cmd == '/') {
+            if (strlen(cmd) >= PATH_MAX || !executable_file(cmd))
+                return false;
+            strcpy(out, cmd);
+            return true;
+        }
+        char resolved[PATH_MAX];
+        if (!realpath(cmd, resolved) || !executable_file(resolved))
+            return false;
+        strcpy(out, resolved);
+        return true;
+    }
+    const char *path = getenv("PATH");
+    if (!path || !*path)
+        path = "/usr/local/bin:/usr/bin:/bin";
+    size_t cmd_len = strlen(cmd);
+    const char *p = path;
+    while (*p) {
+        const char *sep = strchr(p, ':');
+        size_t dir_len = sep ? (size_t)(sep - p) : strlen(p);
+        if (dir_len > 0 && p[0] == '/') {
+            while (dir_len > 1 && p[dir_len - 1] == '/')
+                dir_len--;
+            size_t need = dir_len + (dir_len == 1 ? 0 : 1) + cmd_len + 1;
+            if (need <= PATH_MAX) {
+                char cand[PATH_MAX];
+                memcpy(cand, p, dir_len);
+                size_t off = dir_len;
+                if (dir_len > 1)
+                    cand[off++] = '/';
+                memcpy(cand + off, cmd, cmd_len + 1);
+                if (executable_file(cand)) {
+                    strcpy(out, cand);
+                    return true;
+                }
+            }
+        }
+        if (!sep)
+            break;
+        p = sep + 1;
+    }
+    return false;
+}
+
+static void usage(void)
+{
+    puts("Usage: excon [--check] [--defaults] [--profile] [--run <command> [args...]]\n"
+         "             [--version] [--help]\n"
+         "Run from an active local Linux VT. Ctrl+Alt+F1 switches to tty1.");
+}
+
 static bool check(struct app *a, bool defaults, bool verbose)
 {
     a->stage = "configuration";
@@ -744,12 +820,15 @@ static bool check(struct app *a, bool defaults, bool verbose)
     a->text = a->config.backend == MC_TEXT || (a->config.backend == MC_AUTO && active != 1);
     a->pixels = a->config.pixels;
     bool terminfo = mc_terminfo_ok("excon");
-    struct passwd *pw = getpwuid(getuid());
-    bool shell = false;
-    if (pw && pw->pw_shell && *pw->pw_shell == '/' && strlen(pw->pw_shell) < sizeof a->shell) {
-        strcpy(a->shell, pw->pw_shell);
-        struct stat st;
-        shell = stat(a->shell, &st) == 0 && S_ISREG(st.st_mode) && !access(a->shell, X_OK);
+    bool target = false;
+    if (a->run_argv) {
+        target = resolve_command(a->run_argv[0], a->shell);
+    } else {
+        struct passwd *pw = getpwuid(getuid());
+        if (pw && pw->pw_shell && *pw->pw_shell == '/' && strlen(pw->pw_shell) < sizeof a->shell) {
+            strcpy(a->shell, pw->pw_shell);
+            target = executable_file(a->shell);
+        }
     }
     bool local = mc_session_check(&a->session);
     int rows = 24, cols = 80;
@@ -763,9 +842,9 @@ static bool check(struct app *a, bool defaults, bool verbose)
     mc_term_shortcuts(a->term, a->config.copy, a->config.paste);
     a->devices.input =
         mc_input_new_variant(a->term, a->config.layout, a->config.variant, switch_vt, a);
-    if (verbose)
+    if (verbose) {
         printf("Config %s\nBackend %s (%d enabled DRM outputs)\nLayout %s%s%s %s\nFont %s\n"
-               "Terminfo %s\nShell %s\nActive local VT %s\n",
+               "Terminfo %s\n",
                defaults              ? "defaults"
                : a->config.from_file ? "file OK"
                                      : "defaults (no user file)",
@@ -774,11 +853,21 @@ static bool check(struct app *a, bool defaults, bool verbose)
                a->font   ? "OK"
                : a->text ? "unused"
                          : "unavailable",
-               terminfo ? "OK" : "missing", shell ? "OK" : "unavailable", local ? "yes" : "no");
+               terminfo ? "OK" : "missing");
+        if (a->run_argv) {
+            if (target)
+                printf("Command OK (%s)\n", a->shell);
+            else
+                puts("Command unavailable");
+        } else {
+            printf("Shell %s\n", target ? "OK" : "unavailable");
+        }
+        printf("Active local VT %s\n", local ? "yes" : "no");
+    }
     if (!local || getenv("EXCON"))
         a->stage = "unprivileged foreground VT login required";
-    else if (!shell)
-        a->stage = "login shell";
+    else if (!target)
+        a->stage = a->run_argv ? "command lookup" : "login shell";
     else if (!terminfo)
         a->stage = "missing excon terminfo";
     else if (!a->devices.input)
@@ -796,6 +885,7 @@ int main(int argc, char **argv)
         return 1;
     setlocale(LC_ALL, "");
     bool verbose = false, defaults = false, profile = false;
+    char **run_argv = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--check"))
             verbose = true;
@@ -803,12 +893,18 @@ int main(int argc, char **argv)
             defaults = true;
         else if (!strcmp(argv[i], "--profile"))
             profile = true;
-        else if (!strcmp(argv[i], "--version")) {
+        else if (!strcmp(argv[i], "--run")) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                usage();
+                return 2;
+            }
+            run_argv = &argv[i + 1];
+            break;
+        } else if (!strcmp(argv[i], "--version")) {
             puts("Excon " MC_VERSION);
             return 0;
         } else {
-            puts("Usage: excon [--check] [--defaults] [--profile] [--version] [--help]\n"
-                 "Run from an active local Linux VT. Ctrl+Alt+F1 switches to tty1.");
+            usage();
             return strcmp(argv[i], "--help") ? 2 : 0;
         }
     }
@@ -816,12 +912,14 @@ int main(int argc, char **argv)
     if (!a)
         return 1;
     a->profile = profile;
+    a->run_argv = run_argv;
     a->pty.fd = a->signals = a->poll_fd = a->card.fd = -1;
     bool ok = check(a, defaults, verbose) && (verbose || (prepare(a) && loop(a)));
     if (!finish(a))
         ok = false;
     if (!ok)
         fprintf(stderr, "Excon stopped during %s.\n", a->stage);
+    int rc = ok ? (a->run_argv && a->has_exit_code ? a->exit_code : 0) : 1;
     free(a);
-    return ok ? 0 : 1;
+    return rc;
 }

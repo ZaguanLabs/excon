@@ -45,6 +45,17 @@ int main(int argc, char **argv)
         child();
         return 0;
     }
+    if (argc == 5 && !strcmp(argv[1], "--argv-test")) {
+        CHECK(!strcmp(argv[0], "custom-argv0"));
+        CHECK(!strcmp(argv[2], "--help"));
+        CHECK(!strcmp(argv[3], "hello world"));
+        CHECK(!strcmp(argv[4], "42"));
+        CHECK(fcntl(126, F_GETFD) < 0 && errno == EBADF);
+        CHECK(!strcmp(getenv("TERM"), "excon") && !strcmp(getenv("EXCON"), "1"));
+        CHECK(!strcmp(getenv("COLORTERM"), "truecolor") && !getenv("LIBSEAT_BACKEND"));
+        CHECK(write(1, "ARGV_OK", 7) == 7);
+        return 42;
+    }
     struct mc_pty *p = calloc(1, sizeof *p);
     CHECK(p);
     CHECK(setenv("COLUMNS", "50", 1) == 0 && setenv("LINES", "40", 1) == 0 &&
@@ -66,6 +77,34 @@ int main(int argc, char **argv)
     mc_pty_close(p);
     CHECK(waitpid(pid, NULL, WNOHANG) == -1 && errno == ECHILD);
     CHECK(getenv("COLUMNS") && getenv("LINES"));
+
+    char *empty_argv[] = {NULL};
+    char empty_str[] = "";
+    char *blank_argv[] = {empty_str, NULL};
+    char arg0[] = "custom-argv0", arg1[] = "--argv-test", arg2[] = "--help";
+    char arg3[] = "hello world", arg4[] = "42";
+    char *custom_argv[] = {arg0, arg1, arg2, arg3, arg4, NULL};
+    CHECK(!mc_pty_open_argv(p, "/proc/self/exe", NULL, 24, 80, true));
+    CHECK(!mc_pty_open_argv(p, "/proc/self/exe", empty_argv, 24, 80, true));
+    CHECK(!mc_pty_open_argv(p, "/proc/self/exe", blank_argv, 24, 80, true));
+    CHECK(!mc_pty_open_argv(p, "relative", custom_argv, 24, 80, true));
+    CHECK(!mc_pty_open_argv(p, "/tmp", custom_argv, 24, 80, true));
+    CHECK(dup2(0, 126) == 126);
+    CHECK(mc_pty_open_argv(p, "/proc/self/exe", custom_argv, 24, 80, true));
+    close(126);
+    receive(p->fd, "ARGV_OK");
+    for (;;) {
+        struct pollfd poller = {.fd = p->fd, .events = POLLIN};
+        CHECK(poll(&poller, 1, 3000) > 0);
+        char drain[64];
+        ssize_t n = read(p->fd, drain, sizeof drain);
+        if (n == 0 || (n < 0 && errno == EIO))
+            break;
+        CHECK(n > 0 || errno == EAGAIN || errno == EINTR);
+    }
+    int status = 0;
+    CHECK(mc_pty_close_status(p, &status));
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
     free(p);
     return 0;
 }

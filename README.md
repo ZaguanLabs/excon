@@ -58,7 +58,16 @@ excon --check
 excon
 ```
 
-`excon --check` validates configuration, DRM vs. text backend detection, XKB layout (auto-detected from `/etc/vconsole.conf`), font loading, terminfo, login shell, and active `seat0` VT ownership without claiming any devices.
+Or launch a single TUI application in `excon` on demand without replacing your console shell — `excon` opens a full-screen session for that command, propagates its exit code, and drops straight back to your stock Linux console when it exits:
+
+```sh
+excon --run codex -p zaguanai
+excon --run vim README.md
+```
+
+Everything after `--run` is passed verbatim to the command (so flags like `-p` or `--help` go directly to the app). You can also combine flags before `--run`, e.g. `excon --check --run codex` or `excon --profile --run codex`.
+
+`excon --check` validates configuration, DRM vs. text backend detection, XKB layout (auto-detected from `/etc/vconsole.conf`), font loading, terminfo, login shell (or `--run` command), and active `seat0` VT ownership without claiming any devices.
 
 > **NVIDIA note:** Intel and AMD KMS consoles work out of the box. On proprietary NVIDIA drivers (`nvidia-drm`), enable `nvidia-drm.modeset=1 nvidia-drm.fbdev=1` on the kernel command line to expose an active DRM framebuffer output (otherwise `excon` falls back automatically to the 16-colour `text` backend).
 

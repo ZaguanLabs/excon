@@ -2,7 +2,7 @@
 
 Name:           excon
 Version:        1.0.0
-Release:        %mkrel 0.rc1.4
+Release:        %mkrel 0.rc1.5
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
 License:        MIT
@@ -84,6 +84,10 @@ cp -p %{SOURCE1} subprojects/packagecache/libvterm-%{vterm_version}.tar.gz
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.5
+- Add --run <command> [args...] mode to launch a single command directly in Excon
+- Propagate child exit status in --run mode and validate target command in --check
+
 * Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.4
 - Add HarfBuzz OpenType ligature shaping (calt/liga/clig) with ligature-safe incremental blits
 - Load matching Bold/Italic/BoldItalic faces automatically via Fontconfig when available

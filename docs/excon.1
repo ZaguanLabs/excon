@@ -6,14 +6,17 @@ excon \- unprivileged full-screen Linux virtual terminal emulator
 [\fB\-\-check\fR]
 [\fB\-\-defaults\fR]
 [\fB\-\-profile\fR]
+[\fB\-\-run\fR \fIcommand\fR [\fIargs\fR...]]
 [\fB\-\-version\fR]
 [\fB\-\-help\fR]
 .SH DESCRIPTION
 .B excon
 runs a single unprivileged terminal session directly on an active local Linux
 virtual terminal (VT) without X11, Wayland, or a desktop environment.
-It starts from an authenticated text login, launches the user's interactive
-shell inside a private pseudo-terminal (PTY) with
+It starts from an authenticated text login, launches either the user's
+interactive login shell or a specified command
+.RB ( \-\-run )
+inside a private pseudo-terminal (PTY) with
 .BR TERM=excon ,
 and restores the launching login shell on exit.
 .PP
@@ -53,6 +56,30 @@ and system layout detection, using built-in defaults only.
 Print a frame-timing summary (average and maximum durations for foreground
 checks, frame extraction, pixel blitting, page-flip submission, and vblank
 wait) to stderr on exit.
+.TP
+.BI \-\-run " command " \fR[\fIargs\fR...]
+Run
+.I command
+directly inside the Excon PTY instead of the user's interactive login shell,
+then exit and restore the launching console when
+.I command
+terminates.
+All arguments following
+.B \-\-run
+are passed verbatim to
+.I command
+without being interpreted by
+.BR excon .
+Bare command names are resolved through absolute entries in
+.BR PATH ;
+relative or absolute paths containing a slash are resolved directly.
+When
+.B excon
+itself succeeds, it returns the exit status of
+.I command
+(or
+.RI 128+ signal
+if terminated by a signal).
 .TP
 .B \-\-version
 Print version information and exit.
@@ -179,6 +206,13 @@ Optional opt-in Zsh login hook for automatic start on
 Returns 0 on clean exit (or passing
 .BR \-\-check ),
 1 on runtime or preflight failure, and 2 on invalid command-line arguments.
+In
+.B \-\-run
+mode, a successful
+.B excon
+session propagates the child command's exit status (or
+.RI 128+ signal
+if terminated by a signal).
 .SH SEE ALSO
 .BR excon (5),
 .BR infocmp (1),

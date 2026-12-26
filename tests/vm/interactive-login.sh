@@ -23,4 +23,11 @@ sleep 0.2
 excon --check || exit 1
 stty -a | grep -Eq '(^|[[:space:]])echo([ ;]|$)' || exit 1
 touch /run/result/killed_restored
+excon --run sh -c 'printf "%s:%s:%s:%s" "$TERM" "$EXCON" "$1" "$2" > /run/result/run_out; exit 42' _ --hello world
+echo "run_exit $?"
+excon --run /nonexistent-excon-cmd
+echo "run_missing $?"
+excon --check || exit 1
+stty -a | grep -Eq '(^|[[:space:]])echo([ ;]|$)' || exit 1
+touch /run/result/run_done
 sleep 400

@@ -71,9 +71,14 @@ wait_for test -f killed_restored
 # Confirm no orphan interactive bash survives SIGKILL of excon.
 wait_for sh -c '! pidof bash >/dev/null 2>&1'
 echo "M3 KILL_RECOVERY ok"
+wait_for test -f run_done
+[ "$(cat run_out)" = "excon:1:--hello:world" ]
+echo "M3 RUN_CMD ok"
 cat log1
 grep -q 'exit 0' log1
 grep -q 'kill_exit 137' log1
+grep -q 'run_exit 42' log1
+grep -q 'run_missing 1' log1
 echo "M3 PASS"
 trap - EXIT
 poweroff -f

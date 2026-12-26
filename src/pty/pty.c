@@ -19,11 +19,12 @@ static bool dimensions(int rows, int cols)
     return rows >= 2 && rows <= 256 && cols >= 2 && cols <= 512;
 }
 
-bool mc_pty_open(struct mc_pty *p, const char *path, int rows, int cols, bool rgb)
+bool mc_pty_open_argv(struct mc_pty *p, const char *path, char *const argv[], int rows, int cols,
+                      bool rgb)
 {
     struct stat st;
-    if (!path || *path != '/' || !dimensions(rows, cols) || stat(path, &st) != 0 ||
-        !S_ISREG(st.st_mode) || access(path, X_OK))
+    if (!p || !path || *path != '/' || !argv || !argv[0] || !*argv[0] || !dimensions(rows, cols) ||
+        stat(path, &st) != 0 || !S_ISREG(st.st_mode) || access(path, X_OK))
         return false;
     struct winsize ws = {.ws_row = rows, .ws_col = cols};
     int master;
@@ -46,7 +47,7 @@ bool mc_pty_open(struct mc_pty *p, const char *path, int rows, int cols, bool rg
             setenv("TERM_PROGRAM", "Excon", 1) || setenv("EXCON", "1", 1) ||
             (rgb ? setenv("COLORTERM", "truecolor", 1) : unsetenv("COLORTERM")))
             _exit(126);
-        execl(path, strrchr(path, '/') + 1, "-i", (char *)NULL);
+        execv(path, argv);
         _exit(127);
     }
     p->fd = master;
@@ -59,6 +60,23 @@ bool mc_pty_open(struct mc_pty *p, const char *path, int rows, int cols, bool rg
         return false;
     }
     return true;
+}
+
+bool mc_pty_open(struct mc_pty *p, const char *path, int rows, int cols, bool rgb)
+{
+    if (!path || *path != '/')
+        return false;
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1])
+        return false;
+    size_t len = strlen(slash + 1);
+    if (len >= NAME_MAX + 1)
+        return false;
+    char name[NAME_MAX + 1];
+    memcpy(name, slash + 1, len + 1);
+    char flag[] = "-i";
+    char *argv[] = {name, flag, NULL};
+    return mc_pty_open_argv(p, path, argv, rows, cols, rgb);
 }
 
 bool mc_pty_queue(void *data, const char *bytes, size_t n)
@@ -119,21 +137,46 @@ bool mc_pty_resize(struct mc_pty *p, int rows, int cols)
     return ioctl(p->fd, TIOCSWINSZ, &ws) == 0;
 }
 
-void mc_pty_close(struct mc_pty *p)
+bool mc_pty_close_status(struct mc_pty *p, int *status)
 {
+    bool have_status = false;
+    int st = 0;
+    if (p->pid > 0) {
+        pid_t r = waitpid(p->pid, &st, WNOHANG);
+        if (r == p->pid) {
+            have_status = true;
+            p->pid = 0;
+        } else if (r < 0 && errno == ECHILD) {
+            p->pid = 0;
+        }
+    }
     if (p->fd >= 0)
         close(p->fd);
     if (p->pid > 0) {
-        pid_t r = waitpid(p->pid, NULL, WNOHANG);
-        if (r == p->pid || (r < 0 && errno == ECHILD))
-            p->pid = 0;
+        /* Give a child that just closed the slave PTY a brief grace window to
+         * finish exiting before SIGHUP so its real exit code is preserved. */
+        for (int i = 0; i < 10 && p->pid > 0; i++) {
+            nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
+            pid_t r = waitpid(p->pid, &st, WNOHANG);
+            if (r == p->pid) {
+                have_status = true;
+                p->pid = 0;
+            } else if (r < 0 && errno == ECHILD) {
+                p->pid = 0;
+            }
+        }
     }
     if (p->pid > 0) {
         kill(-p->pid, SIGHUP);
         kill(p->pid, SIGHUP);
         for (int i = 0; i < 50; i++) {
-            pid_t r = waitpid(p->pid, NULL, WNOHANG);
-            if (r == p->pid || (r < 0 && errno == ECHILD)) {
+            pid_t r = waitpid(p->pid, &st, WNOHANG);
+            if (r == p->pid) {
+                have_status = true;
+                p->pid = 0;
+                break;
+            }
+            if (r < 0 && errno == ECHILD) {
                 p->pid = 0;
                 break;
             }
@@ -142,10 +185,21 @@ void mc_pty_close(struct mc_pty *p)
         if (p->pid > 0) {
             kill(-p->pid, SIGKILL);
             kill(p->pid, SIGKILL);
-            while (waitpid(p->pid, NULL, 0) < 0 && errno == EINTR) {
+            pid_t r;
+            while ((r = waitpid(p->pid, &st, 0)) < 0 && errno == EINTR) {
             }
+            if (r == p->pid)
+                have_status = true;
         }
     }
     explicit_bzero(p, sizeof *p);
     p->fd = -1;
+    if (status && have_status)
+        *status = st;
+    return have_status;
+}
+
+void mc_pty_close(struct mc_pty *p)
+{
+    (void)mc_pty_close_status(p, NULL);
 }

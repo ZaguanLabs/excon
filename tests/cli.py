@@ -10,12 +10,12 @@ import sys
 import tempfile
 
 
-def run_cli(binary, args, env=None, stdin=subprocess.DEVNULL):
+def run_cli(binary, args, env=None, stdin=subprocess.DEVNULL, cwd=None):
     base = dict(os.environ, XDG_SESSION_ID="fake", XDG_SEAT="seat0",
                 XDG_SESSION_TYPE="tty", LIBSEAT_BACKEND="seatd")
     if env:
         base.update(env)
-    return subprocess.run([binary, *args], env=base, stdin=stdin,
+    return subprocess.run([binary, *args], env=base, stdin=stdin, cwd=cwd,
                           capture_output=True, timeout=5, text=True)
 
 
@@ -29,6 +29,14 @@ def test_excon_cli(binary, terminfo_dir):
         raise RuntimeError(r)
 
     r = run_cli(binary, ["--unknown-flag"])
+    if r.returncode != 2 or "Usage: excon" not in r.stdout:
+        raise RuntimeError(r)
+
+    r = run_cli(binary, ["--run"])
+    if r.returncode != 2 or "Usage: excon" not in r.stdout:
+        raise RuntimeError(r)
+
+    r = run_cli(binary, ["--run", ""])
     if r.returncode != 2 or "Usage: excon" not in r.stdout:
         raise RuntimeError(r)
 
@@ -68,6 +76,47 @@ def test_excon_cli(binary, terminfo_dir):
         finally:
             os.close(slave)
             os.close(master)
+
+        # --run resolves explicit paths, $PATH commands, and passes trailing args verbatim.
+        r = run_cli(binary, ["--check", "--defaults", "--run", "/bin/true"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Command OK (/bin/true)" not in r.stdout:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--check", "--defaults", "--run", "sh", "--unknown-flag", "--help"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Command OK (/" not in r.stdout or "Usage: excon" in r.stdout:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--check", "--defaults", "--run", "/nonexistent-excon-cmd"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Command unavailable" not in r.stdout:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--check", "--defaults", "--run", "/tmp"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Command unavailable" not in r.stdout:
+            raise RuntimeError(r)
+
+        # Relative paths resolve cleanly, while empty/relative PATH segments are ignored.
+        tool = Path(tmp) / "excon-test-tool"
+        make_exec(tool, "exit 0")
+        r = run_cli(binary, ["--check", "--defaults", "--run", "./excon-test-tool"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)}, cwd=tmp)
+        if r.returncode != 1 or f"Command OK ({tool.resolve()})" not in r.stdout:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--check", "--defaults", "--run", "excon-test-tool"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg),
+                         "PATH": ".:/usr/bin:/bin:"}, cwd=tmp)
+        if r.returncode != 1 or "Command unavailable" not in r.stdout:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--check", "--defaults", "--run", "excon-test-tool"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg),
+                         "PATH": f"{tmp}:/usr/bin:/bin"}, cwd=tmp)
+        if r.returncode != 1 or f"Command OK ({tool})" not in r.stdout:
+            raise RuntimeError(r)
 
 
 def make_exec(path, body):
@@ -135,7 +184,7 @@ def test_hook(shell_cmd, hook_path):
 
 
 def main():
-    binary = sys.argv[1]
+    binary = str(Path(sys.argv[1]).resolve())
     terminfo_dir = sys.argv[2]
     data_dir = Path(sys.argv[3])
     test_excon_cli(binary, terminfo_dir)

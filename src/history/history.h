@@ -8,14 +8,16 @@
 enum { MC_MAX_LINES = 10000, MC_MAX_HISTORY = 16 * 1024 * 1024, MC_MAX_QUERY = 256 };
 
 struct mc_line {
-    size_t length, extra;
+    uint32_t length, extra;
     bool continuation;
     char text[];
 };
 
 /* The retained IDs form [first, next). next is also the live viewport. */
 struct mc_history {
-    struct mc_line **lines;
+    uint32_t *lines;
+    uint8_t *buf;
+    size_t buf_cap, head, tail, wrap;
     size_t capacity, limit, bytes;
     uint64_t first, next, top;
     bool clipped;

@@ -1,5 +1,4 @@
 #include "render.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <utf8proc.h>
@@ -19,8 +18,11 @@ bool mc_cache(struct mc_frame *cache, const struct mc_frame *frame)
 
 /* Linux VTs use the console palette. Pick the nearest ANSI colour and
  * keep bright foregrounds distinct even on a 16-colour text display. */
-static int colour(const uint8_t rgb[3])
+static int colour(const uint8_t rgb[3], uint32_t *last_key, int *last_val)
 {
+    uint32_t key = ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | rgb[2];
+    if (key == *last_key)
+        return *last_val;
     static const uint8_t palette[16][3] = {
         {0, 0, 0},     {170, 0, 0},    {0, 170, 0},    {170, 85, 0},
         {0, 0, 170},   {170, 0, 170},  {0, 170, 170},  {170, 170, 170},
@@ -28,16 +30,17 @@ static int colour(const uint8_t rgb[3])
         {85, 85, 255}, {255, 85, 255}, {85, 255, 255}, {255, 255, 255}};
     int best = 0, dist = 1000000;
     for (int i = 0; i < 16; ++i) {
-        int sum = 0;
-        for (int k = 0; k < 3; ++k) {
-            int d = (int)palette[i][k] - rgb[k];
-            sum += d * d;
-        }
+        int dr = (int)palette[i][0] - rgb[0];
+        int dg = (int)palette[i][1] - rgb[1];
+        int db = (int)palette[i][2] - rgb[2];
+        int sum = dr * dr + dg * dg + db * db;
         if (sum < dist) {
             best = i;
             dist = sum;
         }
     }
+    *last_key = key;
+    *last_val = best;
     return best;
 }
 
@@ -46,6 +49,10 @@ static int glyph(char *out, const struct mc_cell *c, bool pad_wide)
     uint32_t ch = c->chars[0];
     if (!ch)
         ch = ' ';
+    if (!c->chars[1] && ch >= 32 && ch < 127 && c->width == 1) {
+        out[0] = (char)ch;
+        return 1;
+    }
     if (c->chars[1]) {
         utf8proc_int32_t pair[2] = {(int32_t)ch, (int32_t)c->chars[1]};
         if (ch <= 0x10ffff && c->chars[1] <= 0x10ffff &&
@@ -63,15 +70,39 @@ static int glyph(char *out, const struct mc_cell *c, bool pad_wide)
         }
         return 1;
     }
-    int len = (int)utf8proc_encode_char(ch, (uint8_t *)out);
-    if (len <= 0) {
-        out[0] = '?';
+    int len;
+    if (ch < 0x80) {
+        out[0] = (char)ch;
         len = 1;
+    } else if (ch < 0x800) {
+        out[0] = (char)(0xc0 | (ch >> 6));
+        out[1] = (char)(0x80 | (ch & 0x3f));
+        len = 2;
+    } else {
+        out[0] = (char)(0xe0 | (ch >> 12));
+        out[1] = (char)(0x80 | ((ch >> 6) & 0x3f));
+        out[2] = (char)(0x80 | (ch & 0x3f));
+        len = 3;
     }
     /* Linux VTs render every glyph in one cell; pad wide cells to keep columns aligned. */
     if (c->width == 2 && pad_wide)
         out[len++] = ' ';
     return len;
+}
+
+static char *put_uint(char *p, unsigned v)
+{
+    char *s = p;
+    do {
+        *p++ = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    for (char *e = p - 1; s < e; s++, e--) {
+        char t = *s;
+        *s = *e;
+        *e = t;
+    }
+    return p;
 }
 
 bool mc_console(const struct mc_frame *frame, struct mc_frame *cache, mc_sink output, void *ctx)
@@ -80,38 +111,64 @@ bool mc_console(const struct mc_frame *frame, struct mc_frame *cache, mc_sink ou
         frame->rows > MC_MAX_ROWS || !mc_cache(cache, frame))
         return false;
     bool changed = false;
+    uint32_t fg_key = UINT32_MAX, bg_key = UINT32_MAX;
+    int fg_val = 7, bg_val = 0;
+    char buf[4096];
+
     for (int row = 0; row < frame->rows; row++) {
         const struct mc_cell *line = frame->cells + row * frame->cols;
         struct mc_cell *old = cache->cells + row * frame->cols;
         size_t bytes = (size_t)frame->cols * sizeof *old;
         if (!memcmp(line, old, bytes))
             continue;
-        char buf[64 * MC_MAX_COLS + 64];
-        size_t n = (size_t)snprintf(buf, sizeof buf, "\033[%d;1H", row + 1);
+        char *p = buf;
+        *p++ = '\033';
+        *p++ = '[';
+        p = put_uint(p, (unsigned)(row + 1));
+        *p++ = ';';
+        *p++ = '1';
+        *p++ = 'H';
         int last = -1;
         for (int col = 0; col < frame->cols; col++) {
             const struct mc_cell *c = &line[col];
             if (!c->width)
                 continue;
-            int fg = colour(c->reverse ? c->bg : c->fg);
-            int bg = colour(c->reverse ? c->fg : c->bg);
+            if ((size_t)(p - buf) > sizeof buf - 48) {
+                if (!output(ctx, buf, (size_t)(p - buf)))
+                    return false;
+                p = buf;
+            }
+            int fg = colour(c->reverse ? c->bg : c->fg, &fg_key, &fg_val);
+            int bg = colour(c->reverse ? c->fg : c->bg, &bg_key, &bg_val);
             int attr = fg | (bg << 4) | (c->bold << 8) | (!!c->underline << 9) | (c->italic << 10);
             if (last != attr) {
-                int len =
-                    snprintf(buf + n, sizeof buf - n, "\033[0%s%s%s;%d;%dm", c->bold ? ";1" : "",
-                             c->underline ? ";4" : "", c->italic ? ";3" : "",
-                             fg < 8 ? 30 + fg : 90 + fg - 8, bg < 8 ? 40 + bg : 100 + bg - 8);
-                if (len < 0 || (size_t)len + 8 >= sizeof buf - n)
-                    return false;
-                n += (size_t)len;
+                *p++ = '\033';
+                *p++ = '[';
+                *p++ = '0';
+                if (c->bold) {
+                    *p++ = ';';
+                    *p++ = '1';
+                }
+                if (c->underline) {
+                    *p++ = ';';
+                    *p++ = '4';
+                }
+                if (c->italic) {
+                    *p++ = ';';
+                    *p++ = '3';
+                }
+                *p++ = ';';
+                p = put_uint(p, (unsigned)(fg < 8 ? 30 + fg : 90 + fg - 8));
+                *p++ = ';';
+                p = put_uint(p, (unsigned)(bg < 8 ? 40 + bg : 100 + bg - 8));
+                *p++ = 'm';
                 last = attr;
             }
-            if (n + 16 >= sizeof buf)
-                return false;
-            n += (size_t)glyph(buf + n, c, col + 1 < frame->cols);
+            p += glyph(p, c, col + 1 < frame->cols);
         }
-        memcpy(buf + n, "\033[0m", 4);
-        if (!output(ctx, buf, n + 4))
+        memcpy(p, "\033[0m", 4);
+        p += 4;
+        if (!output(ctx, buf, (size_t)(p - buf)))
             return false;
         memcpy(old, line, bytes);
         changed = true;
@@ -120,9 +177,15 @@ bool mc_console(const struct mc_frame *frame, struct mc_frame *cache, mc_sink ou
     int y = frame->cursor ? frame->cursor_row : frame->rows - 1;
     int x = frame->cursor ? frame->cursor_col : frame->cols - 1;
     if (changed || cache->cursor_row != y || cache->cursor_col != x) {
-        char pos[48];
-        int n = snprintf(pos, sizeof pos, "\033[%d;%dH", y + 1, x + 1);
-        if (!output(ctx, pos, (size_t)n))
+        char pos[32];
+        char *p = pos;
+        *p++ = '\033';
+        *p++ = '[';
+        p = put_uint(p, (unsigned)(y + 1));
+        *p++ = ';';
+        p = put_uint(p, (unsigned)(x + 1));
+        *p++ = 'H';
+        if (!output(ctx, pos, (size_t)(p - pos)))
             return false;
         cache->cursor_row = y;
         cache->cursor_col = x;

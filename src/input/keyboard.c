@@ -3,6 +3,7 @@
 
 #include <linux/input-event-codes.h>
 #include <locale.h>
+#include <malloc.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xkbcommon/xkbcommon-compose.h>
@@ -16,10 +17,45 @@ struct mc_input {
     struct xkb_keymap *map;
     struct xkb_state *state;
     struct xkb_compose_state *compose;
-    uint8_t down[MC_INPUT_SLOTS][KEY_CNT], count[KEY_CNT];
+    xkb_mod_mask_t mod_bits[6];
+    unsigned cached_mods;
+    bool composing;
+    uint8_t down[MC_INPUT_SLOTS][(KEY_CNT + 3) / 4];
+    uint8_t count[KEY_CNT];
     mc_switch_vt request;
     void *user;
 };
+
+static inline uint8_t key_get(const struct mc_input *in, unsigned dev, unsigned code)
+{
+    return (uint8_t)((in->down[dev][code >> 2] >> ((code & 3u) * 2u)) & 3u);
+}
+
+static inline void key_set(struct mc_input *in, unsigned dev, unsigned code, uint8_t val)
+{
+    uint8_t *slot = &in->down[dev][code >> 2];
+    unsigned shift = (code & 3u) * 2u;
+    *slot = (uint8_t)((*slot & ~(3u << shift)) | ((val & 3u) << shift));
+}
+
+static void reset_compose(struct mc_input *in)
+{
+    xkb_compose_state_reset(in->compose);
+    in->composing = false;
+}
+
+static void refresh_mods(struct mc_input *in)
+{
+    static const uint8_t flags[6] = {
+        MC_SHIFT, MC_ALT, MC_CTRL, MC_SUPER, MC_CAPS_LOCK, MC_NUM_LOCK,
+    };
+    xkb_mod_mask_t eff = xkb_state_serialize_mods(in->state, XKB_STATE_MODS_EFFECTIVE);
+    unsigned mods = 0;
+    for (int i = 0; i < 6; i++)
+        if (eff & in->mod_bits[i])
+            mods |= flags[i];
+    in->cached_mods = mods;
+}
 
 bool mc_input_reset(struct mc_input *in)
 {
@@ -28,9 +64,10 @@ bool mc_input_reset(struct mc_input *in)
         return false;
     xkb_state_unref(in->state);
     in->state = state;
-    xkb_compose_state_reset(in->compose);
+    reset_compose(in);
     memset(in->down, 0, sizeof in->down);
     memset(in->count, 0, sizeof in->count);
+    refresh_mods(in);
     return true;
 }
 
@@ -65,13 +102,23 @@ struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, 
     in->map = xkb_keymap_new_from_names(in->ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
     if (!in->map)
         goto fail;
+    static const char *const mod_names[6] = {
+        XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_ALT,  XKB_MOD_NAME_CTRL,
+        XKB_MOD_NAME_LOGO,  XKB_MOD_NAME_CAPS, XKB_MOD_NAME_NUM,
+    };
+    for (int i = 0; i < 6; i++) {
+        xkb_mod_index_t idx = xkb_keymap_mod_get_index(in->map, mod_names[i]);
+        in->mod_bits[i] = idx != XKB_MOD_INVALID ? ((xkb_mod_mask_t)1u << idx) : 0;
+    }
     struct xkb_compose_table *table = open_compose(in->ctx);
     if (!table)
         goto fail;
     in->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
     xkb_compose_table_unref(table);
-    if (in->compose && mc_input_reset(in))
+    if (in->compose && mc_input_reset(in)) {
+        malloc_trim(0);
         return in;
+    }
 fail:
     mc_input_free(in);
     return NULL;
@@ -92,24 +139,7 @@ void mc_input_free(struct mc_input *in)
     xkb_keymap_unref(in->map);
     xkb_context_unref(in->ctx);
     free(in);
-}
-
-static unsigned modifiers(struct xkb_state *s)
-{
-    unsigned mods = 0;
-    if (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0)
-        mods |= MC_SHIFT;
-    if (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0)
-        mods |= MC_ALT;
-    if (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0)
-        mods |= MC_CTRL;
-    if (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_LOGO, XKB_STATE_MODS_EFFECTIVE) > 0)
-        mods |= MC_SUPER;
-    if (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_EFFECTIVE) > 0)
-        mods |= MC_CAPS_LOCK;
-    if (xkb_state_mod_name_is_active(s, XKB_MOD_NAME_NUM, XKB_STATE_MODS_EFFECTIVE) > 0)
-        mods |= MC_NUM_LOCK;
-    return mods;
+    malloc_trim(0);
 }
 
 static uint32_t level(struct mc_input *in, xkb_keycode_t key, xkb_layout_index_t group,
@@ -124,109 +154,25 @@ static uint32_t level(struct mc_input *in, xkb_keycode_t key, xkb_layout_index_t
 /* Standard PC-101 US base layout key for Kitty alternate-key reporting. */
 static uint32_t pc101_base(unsigned code)
 {
-    switch (code) {
-    case KEY_1:
-        return '1';
-    case KEY_2:
-        return '2';
-    case KEY_3:
-        return '3';
-    case KEY_4:
-        return '4';
-    case KEY_5:
-        return '5';
-    case KEY_6:
-        return '6';
-    case KEY_7:
-        return '7';
-    case KEY_8:
-        return '8';
-    case KEY_9:
-        return '9';
-    case KEY_0:
-        return '0';
-    case KEY_MINUS:
-        return '-';
-    case KEY_EQUAL:
-        return '=';
-    case KEY_Q:
-        return 'q';
-    case KEY_W:
-        return 'w';
-    case KEY_E:
-        return 'e';
-    case KEY_R:
-        return 'r';
-    case KEY_T:
-        return 't';
-    case KEY_Y:
-        return 'y';
-    case KEY_U:
-        return 'u';
-    case KEY_I:
-        return 'i';
-    case KEY_O:
-        return 'o';
-    case KEY_P:
-        return 'p';
-    case KEY_LEFTBRACE:
-        return '[';
-    case KEY_RIGHTBRACE:
-        return ']';
-    case KEY_A:
-        return 'a';
-    case KEY_S:
-        return 's';
-    case KEY_D:
-        return 'd';
-    case KEY_F:
-        return 'f';
-    case KEY_G:
-        return 'g';
-    case KEY_H:
-        return 'h';
-    case KEY_J:
-        return 'j';
-    case KEY_K:
-        return 'k';
-    case KEY_L:
-        return 'l';
-    case KEY_SEMICOLON:
-        return ';';
-    case KEY_APOSTROPHE:
-        return '\'';
-    case KEY_GRAVE:
-        return '`';
-    case KEY_BACKSLASH:
-        return '\\';
-    case KEY_Z:
-        return 'z';
-    case KEY_X:
-        return 'x';
-    case KEY_C:
-        return 'c';
-    case KEY_V:
-        return 'v';
-    case KEY_B:
-        return 'b';
-    case KEY_N:
-        return 'n';
-    case KEY_M:
-        return 'm';
-    case KEY_COMMA:
-        return ',';
-    case KEY_DOT:
-        return '.';
-    case KEY_SLASH:
-        return '/';
-    case KEY_SPACE:
-        return ' ';
-    default:
-        return 0;
-    }
+    static const uint8_t map[KEY_SPACE + 1] = {
+        [KEY_1] = '1',         [KEY_2] = '2',          [KEY_3] = '3',        [KEY_4] = '4',
+        [KEY_5] = '5',         [KEY_6] = '6',          [KEY_7] = '7',        [KEY_8] = '8',
+        [KEY_9] = '9',         [KEY_0] = '0',          [KEY_MINUS] = '-',    [KEY_EQUAL] = '=',
+        [KEY_Q] = 'q',         [KEY_W] = 'w',          [KEY_E] = 'e',        [KEY_R] = 'r',
+        [KEY_T] = 't',         [KEY_Y] = 'y',          [KEY_U] = 'u',        [KEY_I] = 'i',
+        [KEY_O] = 'o',         [KEY_P] = 'p',          [KEY_LEFTBRACE] = '[',
+        [KEY_RIGHTBRACE] = ']', [KEY_A] = 'a',         [KEY_S] = 's',        [KEY_D] = 'd',
+        [KEY_F] = 'f',         [KEY_G] = 'g',          [KEY_H] = 'h',        [KEY_J] = 'j',
+        [KEY_K] = 'k',         [KEY_L] = 'l',          [KEY_SEMICOLON] = ';',
+        [KEY_APOSTROPHE] = '\'', [KEY_GRAVE] = '`',    [KEY_BACKSLASH] = '\\',
+        [KEY_Z] = 'z',         [KEY_X] = 'x',          [KEY_C] = 'c',        [KEY_V] = 'v',
+        [KEY_B] = 'b',         [KEY_N] = 'n',          [KEY_M] = 'm',        [KEY_COMMA] = ',',
+        [KEY_DOT] = '.',       [KEY_SLASH] = '/',      [KEY_SPACE] = ' ',
+    };
+    return code <= KEY_SPACE ? map[code] : 0;
 }
 
-static unsigned function_number(unsigned code)
+static inline unsigned function_number(unsigned code)
 {
     if (code >= KEY_F1 && code <= KEY_F10)
         return code - KEY_F1 + 1;
@@ -237,23 +183,30 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
 {
     if (device >= MC_INPUT_SLOTS || code >= KEY_CNT || action < MC_PRESS || action > MC_RELEASE)
         return false;
-    uint8_t *held = &in->down[device][code];
+    uint8_t prev = key_get(in, device, code);
     xkb_keycode_t key = code + 8;
-    if ((*held == UP) != (action == MC_PRESS))
+    if ((prev == UP) != (action == MC_PRESS))
         return true; /* Duplicate press or stale event after a seat transition. */
-    bool local = *held == LOCAL;
+    bool local = prev == LOCAL;
     if (action == MC_PRESS) {
-        *held = HELD;
-        if (++in->count[code] == 1)
-            xkb_state_update_key(in->state, key, XKB_KEY_DOWN);
+        key_set(in, device, code, HELD);
+        if (++in->count[code] == 1 &&
+            (xkb_state_update_key(in->state, key, XKB_KEY_DOWN) & XKB_STATE_MODS_EFFECTIVE))
+            refresh_mods(in);
     } else if (action == MC_RELEASE) {
-        *held = UP;
-        if (--in->count[code] == 0)
-            xkb_state_update_key(in->state, key, XKB_KEY_UP);
+        key_set(in, device, code, UP);
+        if (--in->count[code] == 0 &&
+            (xkb_state_update_key(in->state, key, XKB_KEY_UP) & XKB_STATE_MODS_EFFECTIVE))
+            refresh_mods(in);
     }
     if (local && action != MC_REPEAT)
         return true;
-    unsigned mods = modifiers(in->state);
+
+    unsigned flags = mc_term_flags(in->term);
+    if (action == MC_RELEASE && !(flags & MC_EVENTS))
+        return mc_term_ok(in->term);
+
+    unsigned mods = in->cached_mods;
     unsigned kmods = mods & MC_KEY_MODS;
     if (local && action == MC_REPEAT &&
         !mc_term_local(in->term, mods, xkb_state_key_get_one_sym(in->state, key)) &&
@@ -261,8 +214,8 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
         return true;
     unsigned vt = function_number(code);
     if (action == MC_PRESS && vt && kmods == (MC_CTRL | MC_ALT)) {
-        *held = LOCAL;
-        xkb_compose_state_reset(in->compose);
+        key_set(in, device, code, LOCAL);
+        reset_compose(in);
         if (in->request)
             in->request(in->user, vt);
         return true;
@@ -272,48 +225,75 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
         bool paging = kmods == MC_SHIFT && (code == KEY_PAGEUP || code == KEY_PAGEDOWN);
         /* Swallow the matching release even if this press leaves history. */
         if (paging || history->top != history->next)
-            *held = LOCAL;
+            key_set(in, device, code, LOCAL);
     }
 
     xkb_keysym_t sym = xkb_state_key_get_one_sym(in->state, key);
     if (action == MC_PRESS && mc_term_local(in->term, mods, sym)) {
-        *held = LOCAL;
-        xkb_compose_state_reset(in->compose);
+        key_set(in, device, code, LOCAL);
+        reset_compose(in);
     }
+
+    /* Fast path for plain printable ASCII without active compose or Kitty all-keys. */
+    if (!in->composing && sym >= 0x20 && sym <= 0x7e && !(flags & MC_ALL_KEYS) &&
+        !(kmods & (MC_CTRL | MC_ALT | MC_SUPER))) {
+        char ascii[2] = {(char)sym, '\0'};
+        struct mc_key event = {
+            .sym = sym,
+            .mods = mods,
+            .action = action,
+            .text = ascii,
+        };
+        return mc_term_key(in->term, &event);
+    }
+
     xkb_layout_index_t group = xkb_state_key_get_layout(in->state, key);
     if (group == XKB_LAYOUT_INVALID)
         return true;
-    char text[64] = {0};
+    char text[64];
     int len = xkb_state_key_get_utf8(in->state, key, text, sizeof text);
     if (action != MC_RELEASE && !(kmods & (MC_CTRL | MC_ALT | MC_SUPER)) &&
-        !(mc_term_flags(in->term) & MC_ALL_KEYS) &&
+        !(flags & MC_ALL_KEYS) && (in->composing || sym >= 0x1000) &&
         xkb_compose_state_feed(in->compose, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
         switch (xkb_compose_state_get_status(in->compose)) {
         case XKB_COMPOSE_COMPOSING:
+            in->composing = true;
             return true;
         case XKB_COMPOSE_CANCELLED:
-            xkb_compose_state_reset(in->compose);
+            reset_compose(in);
             return true;
         case XKB_COMPOSE_COMPOSED:
             len = xkb_compose_state_get_utf8(in->compose, text, sizeof text);
-            xkb_compose_state_reset(in->compose);
+            reset_compose(in);
             break;
         case XKB_COMPOSE_NOTHING:
+            in->composing = false;
             break;
         }
     }
     if (len < 0 || (size_t)len >= sizeof text)
         return false;
-    uint32_t base = pc101_base(code);
-    if (!base)
-        base = level(in, key, 0, 0);
+    text[len] = '\0';
+    bool need_alts = (flags & MC_ALL_KEYS) || (kmods & (MC_ALT | MC_CTRL | MC_SUPER));
+    uint32_t plain = 0, shifted = 0, base = 0;
+    if (need_alts) {
+        plain = level(in, key, group, 0);
+        if (flags & MC_ALTERNATES) {
+            shifted = level(in, key, group, 1);
+            base = pc101_base(code);
+            if (!base)
+                base = level(in, key, 0, 0);
+        } else if (kmods & MC_SHIFT) {
+            shifted = level(in, key, group, 1);
+        }
+    }
     struct mc_key event = {
         .sym = sym,
         .mods = mods,
         .action = action,
         .text = text,
-        .plain = level(in, key, group, 0),
-        .shifted = level(in, key, group, 1),
+        .plain = plain,
+        .shifted = shifted,
         .base = base,
     };
     return mc_term_key(in->term, &event);
@@ -326,13 +306,13 @@ bool mc_input_vt_switch(struct mc_input *in, unsigned device, unsigned code)
     unsigned vt = function_number(code);
     if (!vt)
         return false;
-    uint8_t *held = &in->down[device][code];
-    if (*held != UP)
+    if (key_get(in, device, code) != UP)
         return true;
-    *held = LOCAL;
-    if (++in->count[code] == 1)
-        xkb_state_update_key(in->state, code + 8, XKB_KEY_DOWN);
-    xkb_compose_state_reset(in->compose);
+    key_set(in, device, code, LOCAL);
+    if (++in->count[code] == 1 &&
+        (xkb_state_update_key(in->state, code + 8, XKB_KEY_DOWN) & XKB_STATE_MODS_EFFECTIVE))
+        refresh_mods(in);
+    reset_compose(in);
     if (in->request)
         in->request(in->user, vt);
     return true;
@@ -343,30 +323,29 @@ void mc_input_sync_locks(struct mc_input *in, bool caps, bool num)
     if (!in)
         return;
     xkb_mod_mask_t locked = xkb_state_serialize_mods(in->state, XKB_STATE_MODS_LOCKED);
-    xkb_mod_index_t ci = xkb_keymap_mod_get_index(in->map, XKB_MOD_NAME_CAPS);
-    xkb_mod_index_t ni = xkb_keymap_mod_get_index(in->map, XKB_MOD_NAME_NUM);
-    if (ci != XKB_MOD_INVALID) {
+    if (in->mod_bits[4]) {
         if (caps)
-            locked |= (xkb_mod_mask_t)1u << ci;
+            locked |= in->mod_bits[4];
         else
-            locked &= ~((xkb_mod_mask_t)1u << ci);
+            locked &= ~in->mod_bits[4];
     }
-    if (ni != XKB_MOD_INVALID) {
+    if (in->mod_bits[5]) {
         if (num)
-            locked |= (xkb_mod_mask_t)1u << ni;
+            locked |= in->mod_bits[5];
         else
-            locked &= ~((xkb_mod_mask_t)1u << ni);
+            locked &= ~in->mod_bits[5];
     }
     xkb_state_update_mask(in->state, xkb_state_serialize_mods(in->state, XKB_STATE_MODS_DEPRESSED),
                           xkb_state_serialize_mods(in->state, XKB_STATE_MODS_LATCHED), locked,
                           xkb_state_serialize_layout(in->state, XKB_STATE_LAYOUT_DEPRESSED),
                           xkb_state_serialize_layout(in->state, XKB_STATE_LAYOUT_LATCHED),
                           xkb_state_serialize_layout(in->state, XKB_STATE_LAYOUT_LOCKED));
+    refresh_mods(in);
 }
 
 unsigned mc_input_mods(struct mc_input *in)
 {
-    return modifiers(in->state) & MC_KEY_MODS;
+    return in->cached_mods & MC_KEY_MODS;
 }
 
 bool mc_input_repeats(struct mc_input *in, unsigned code)

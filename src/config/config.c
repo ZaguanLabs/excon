@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,16 +50,11 @@ static bool value(struct mc_config *c, const char *key, const char *val)
             return false;
         return true;
     }
-    if (!strcmp(key, "layout")) {
+    if (!strcmp(key, "layout") || !strcmp(key, "variant")) {
+        char *dst = *key == 'l' ? c->layout : c->variant;
         if (!ident(val, sizeof c->layout))
             return false;
-        strcpy(c->layout, val);
-        return true;
-    }
-    if (!strcmp(key, "variant")) {
-        if (!ident(val, sizeof c->variant))
-            return false;
-        strcpy(c->variant, val);
+        strcpy(dst, val);
         return true;
     }
     if (!strcmp(key, "font")) {
@@ -69,16 +66,20 @@ static bool value(struct mc_config *c, const char *key, const char *val)
         strcpy(c->font, val);
         return true;
     }
-    if (!strcmp(key, "font_size"))
-        return number(val, 8, 48, &c->pixels);
-    if (!strcmp(key, "history_lines"))
-        return number(val, 1, 10000, &c->lines);
-    if (!strcmp(key, "history_mib"))
-        return number(val, 1, 16, &c->mib);
-    if (!strcmp(key, "repeat_delay_ms"))
-        return number(val, 150, 2000, &c->delay);
-    if (!strcmp(key, "repeat_hz"))
-        return number(val, 1, 60, &c->rate);
+    static const struct {
+        char name[16];
+        int16_t min, max;
+        uint16_t off;
+    } nums[] = {
+        {"font_size", 8, 48, offsetof(struct mc_config, pixels)},
+        {"history_lines", 1, 10000, offsetof(struct mc_config, lines)},
+        {"history_mib", 1, 16, offsetof(struct mc_config, mib)},
+        {"repeat_delay_ms", 150, 2000, offsetof(struct mc_config, delay)},
+        {"repeat_hz", 1, 60, offsetof(struct mc_config, rate)},
+    };
+    for (size_t i = 0; i < sizeof nums / sizeof *nums; i++)
+        if (!strcmp(key, nums[i].name))
+            return number(val, nums[i].min, nums[i].max, (int *)((char *)c + nums[i].off));
     if (!strcmp(key, "copy_key") || !strcmp(key, "paste_key")) {
         if (val[1] || *val < 'a' || *val > 'z')
             return false;
@@ -129,12 +130,18 @@ bool mc_config_parse(struct mc_config *c, const char *path)
 
 static void system_layout(struct mc_config *c)
 {
-    FILE *f = fopen("/etc/vconsole.conf", "re");
-    if (!f)
+    int fd = open("/etc/vconsole.conf", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
         return;
-    char buf[256];
+    char text[4096];
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0)
+        return;
+    text[n] = '\0';
     bool have_xkb = false;
-    while (fgets(buf, sizeof buf, f)) {
+    char *cur = text, *buf;
+    while ((buf = strsep(&cur, "\n"))) {
         bool xkb = !strncmp(buf, "XKBLAYOUT=", 10);
         bool var = !strncmp(buf, "XKBVARIANT=", 11);
         bool keymap = !strncmp(buf, "KEYMAP=", 7);
@@ -154,7 +161,6 @@ static void system_layout(struct mc_config *c)
             value(c, "layout", !strcmp(p, "uk") ? "gb" : p);
         }
     }
-    fclose(f);
 }
 
 bool mc_config_read(struct mc_config *c, bool defaults)

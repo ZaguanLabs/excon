@@ -21,6 +21,7 @@ bool mc_foreground(const struct mc_session *session, bool graphics);
 bool mc_open_device(struct libseat *seat, const char *path, struct mc_device *device);
 bool mc_close_device(struct libseat *seat, struct mc_device *device);
 bool mc_on_seat0(struct udev_device *device);
+int mc_drm_outputs(void);
 bool mc_open_card(struct libseat *seat, struct udev *udev, struct mc_device *card);
 
 #endif

@@ -27,11 +27,11 @@ struct mc_key {
 
 struct mc_cell {
     uint32_t chars[6];
-    uint8_t width;
     uint8_t fg[3], bg[3];
-    uint8_t bold, italic, reverse, underline, pad;
+    uint8_t width : 2, bold : 1, italic : 1, reverse : 1, underline : 2, pad_bits : 1;
+    uint8_t pad;
 };
-_Static_assert(sizeof(struct mc_cell) == 36, "mc_cell must have no implicit padding");
+_Static_assert(sizeof(struct mc_cell) == 32, "mc_cell must be 32 bytes with no implicit padding");
 
 struct mc_term *mc_term_new(int rows, int cols, mc_sink sink, void *context);
 void mc_term_free(struct mc_term *term);
@@ -39,6 +39,7 @@ bool mc_term_feed(struct mc_term *term, const char *bytes, size_t len);
 bool mc_term_resize(struct mc_term *term, int rows, int cols);
 bool mc_term_key(struct mc_term *term, const struct mc_key *event);
 unsigned mc_term_flags(const struct mc_term *term);
+bool mc_term_ok(const struct mc_term *term);
 bool mc_term_alternate(const struct mc_term *term);
 bool mc_term_sync(const struct mc_term *term);
 struct mc_history *mc_term_history(struct mc_term *term);

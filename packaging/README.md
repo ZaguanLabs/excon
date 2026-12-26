@@ -46,7 +46,8 @@ rpmlint build-rpm/SPECS/excon.spec build-rpm/RPMS/*/*.rpm build-rpm/SRPMS/*.rpm
 ## Private libvterm build
 
 - Keep [libvterm.wrap](../subprojects/libvterm.wrap) (SHA-256 pinned),
-  `libvterm-hooks.patch` and `libvterm-bounds.patch` together. Retain the MIT
+  `libvterm-hooks.patch`, `libvterm-bounds.patch` and `libvterm-perf.patch`
+  together. Retain the MIT
   [libvterm-LICENSE](libvterm-LICENSE) alongside distributed binaries.
 - Keep the patched header and static archive private to `libexcon-core.a`.
   The hooks extend `VTermStateFallbacks`, so never combine the private header

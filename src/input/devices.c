@@ -16,6 +16,14 @@ static bool is_fn_key(unsigned code)
  * original Ctrl/Alt press (without injecting synthetic keys into xkb_state). */
 static unsigned live_evdev_mods(const struct mc_devices *d)
 {
+    static const struct {
+        uint8_t l, r, mod;
+    } map[] = {
+        {KEY_LEFTCTRL, KEY_RIGHTCTRL, MC_CTRL},
+        {KEY_LEFTALT, KEY_RIGHTALT, MC_ALT},
+        {KEY_LEFTSHIFT, KEY_RIGHTSHIFT, MC_SHIFT},
+        {KEY_LEFTMETA, KEY_RIGHTMETA, MC_SUPER},
+    };
     unsigned mods = 0;
     for (unsigned slot = 0; slot < MC_PANEL_DEVICES; slot++) {
         int fd = d->panel.devices[slot].fd;
@@ -24,18 +32,10 @@ static unsigned live_evdev_mods(const struct mc_devices *d)
         uint8_t bits[(KEY_CNT + 7) / 8] = {0};
         if (ioctl(fd, EVIOCGKEY(sizeof bits), bits) < 0)
             continue;
-        if ((bits[KEY_LEFTCTRL / 8] & (1u << (KEY_LEFTCTRL % 8))) ||
-            (bits[KEY_RIGHTCTRL / 8] & (1u << (KEY_RIGHTCTRL % 8))))
-            mods |= MC_CTRL;
-        if ((bits[KEY_LEFTALT / 8] & (1u << (KEY_LEFTALT % 8))) ||
-            (bits[KEY_RIGHTALT / 8] & (1u << (KEY_RIGHTALT % 8))))
-            mods |= MC_ALT;
-        if ((bits[KEY_LEFTSHIFT / 8] & (1u << (KEY_LEFTSHIFT % 8))) ||
-            (bits[KEY_RIGHTSHIFT / 8] & (1u << (KEY_RIGHTSHIFT % 8))))
-            mods |= MC_SHIFT;
-        if ((bits[KEY_LEFTMETA / 8] & (1u << (KEY_LEFTMETA % 8))) ||
-            (bits[KEY_RIGHTMETA / 8] & (1u << (KEY_RIGHTMETA % 8))))
-            mods |= MC_SUPER;
+        for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+            if ((bits[map[i].l / 8] & (1u << (map[i].l % 8))) ||
+                (bits[map[i].r / 8] & (1u << (map[i].r % 8))))
+                mods |= map[i].mod;
     }
     return mods;
 }

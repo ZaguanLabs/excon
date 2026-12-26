@@ -1,14 +1,13 @@
 #define _GNU_SOURCE
 #include "session.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <limits.h>
 #include <linux/kd.h>
 #include <linux/major.h>
 #include <linux/vt.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
@@ -132,15 +131,18 @@ bool mc_on_seat0(struct udev_device *device)
 
 static bool sysfs_line(const char *path, const char *expected)
 {
-    FILE *f = fopen(path, "re");
-    char buf[32];
-    if (!f)
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
         return false;
-    bool ok = fgets(buf, sizeof buf, f) &&
-              (!strcmp(buf, expected) ||
-               (strncmp(buf, expected, strlen(expected)) == 0 && buf[strlen(expected)] == '\n'));
-    fclose(f);
-    return ok;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return false;
+    buf[n] = '\0';
+    size_t len = strlen(expected);
+    return (size_t)n >= len && !memcmp(buf, expected, len) &&
+           (buf[len] == '\0' || buf[len] == '\n');
 }
 
 static bool valid_card_name(const char *s)
@@ -153,34 +155,54 @@ static bool valid_card_name(const char *s)
     return true;
 }
 
-static int card_enabled_outputs(const char *sysname)
+static int count_drm_outputs(const char *card_prefix)
 {
-    if (!valid_card_name(sysname))
-        return -1;
-    char pattern[128];
-    int n = snprintf(pattern, sizeof pattern, "/sys/class/drm/%s-*/enabled", sysname);
-    if (n <= 0 || (size_t)n >= sizeof pattern)
-        return -1;
-    glob_t files = {0};
-    int res = glob(pattern, 0, NULL, &files);
-    if (res && res != GLOB_NOMATCH)
-        return -1;
+    DIR *dir = opendir("/sys/class/drm");
+    if (!dir)
+        return errno == ENOENT ? 0 : -1;
+    size_t plen = card_prefix ? strlen(card_prefix) : 0;
     int count = 0;
-    for (size_t i = 0; i < files.gl_pathc; ++i) {
-        if (!sysfs_line(files.gl_pathv[i], "enabled"))
-            continue;
-        char status[PATH_MAX];
-        size_t len = strlen(files.gl_pathv[i]);
-        if (len > 7 && len < sizeof status) {
-            memcpy(status, files.gl_pathv[i], len - 7);
-            memcpy(status + len - 7, "status", 7);
-            if (!sysfs_line(status, "connected"))
+    struct dirent *ent;
+    while ((ent = readdir(dir))) {
+        const char *name = ent->d_name;
+        if (card_prefix) {
+            if (strncmp(name, card_prefix, plen) != 0 || name[plen] != '-')
+                continue;
+        } else {
+            if (strncmp(name, "card", 4) != 0 || !isdigit((unsigned char)name[4]))
+                continue;
+            const char *p = name + 4;
+            while (isdigit((unsigned char)*p))
+                p++;
+            if (*p != '-')
                 continue;
         }
+        size_t nlen = strlen(name);
+        if (nlen > PATH_MAX - 32)
+            continue;
+        char path[PATH_MAX];
+        memcpy(path, "/sys/class/drm/", 15);
+        memcpy(path + 15, name, nlen);
+        memcpy(path + 15 + nlen, "/enabled", 9);
+        if (!sysfs_line(path, "enabled"))
+            continue;
+        memcpy(path + 15 + nlen, "/status", 8);
+        if (!sysfs_line(path, "connected"))
+            continue;
         count++;
     }
-    globfree(&files);
+    closedir(dir);
     return count;
+}
+
+int mc_drm_outputs(void)
+{
+    return count_drm_outputs(NULL);
+}
+
+static int card_enabled_outputs(const char *sysname)
+{
+    return valid_card_name(sysname) ? count_drm_outputs(sysname) : -1;
 }
 
 bool mc_open_card(struct libseat *seat, struct udev *udev, struct mc_device *card)

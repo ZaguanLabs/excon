@@ -1,6 +1,5 @@
 #include "term/keyboard.h"
 
-#include <stdio.h>
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -48,12 +47,12 @@ enum key_kind {
 };
 
 struct functional {
-    uint32_t sym;
-    unsigned code;
-    char final;
-    enum key_kind kind;
-    unsigned legacy_code;
-    char legacy_final;
+    uint16_t sym;
+    uint16_t code;
+    uint8_t final;
+    uint8_t kind;
+    uint8_t legacy_code;
+    uint8_t legacy_final;
 };
 
 static const struct functional special[] = {
@@ -80,29 +79,6 @@ static const struct functional special[] = {
     {XKB_KEY_F10, 21, '~', KEY_NAV, 0, 0},
     {XKB_KEY_F11, 23, '~', KEY_NAV, 0, 0},
     {XKB_KEY_F12, 24, '~', KEY_NAV, 0, 0},
-    {XKB_KEY_F13, 57376, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F14, 57377, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F15, 57378, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F16, 57379, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F17, 57380, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F18, 57381, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F19, 57382, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F20, 57383, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F21, 57384, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F22, 57385, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F23, 57386, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F24, 57387, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F25, 57388, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F26, 57389, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F27, 57390, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F28, 57391, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F29, 57392, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F30, 57393, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F31, 57394, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F32, 57395, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F33, 57396, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F34, 57397, 'u', KEY_FUNC, 0, 0},
-    {XKB_KEY_F35, 57398, 'u', KEY_FUNC, 0, 0},
     {XKB_KEY_Return, 13, 'u', KEY_CORE, 0, 0},
     {XKB_KEY_Tab, 9, 'u', KEY_CORE, 0, 0},
     {XKB_KEY_ISO_Left_Tab, 9, 'u', KEY_CORE, 0, 0},
@@ -127,16 +103,6 @@ static const struct functional special[] = {
     {XKB_KEY_Hyper_R, 57451, 'u', KEY_MOD_ONLY, 0, 0},
     {XKB_KEY_Meta_R, 57452, 'u', KEY_MOD_ONLY, 0, 0},
     {XKB_KEY_ISO_Level3_Shift, 57453, 'u', KEY_MOD_ONLY, 0, 0},
-    {XKB_KEY_KP_0, 57399, 'u', KEY_KP_CHAR, '0', 0},
-    {XKB_KEY_KP_1, 57400, 'u', KEY_KP_CHAR, '1', 0},
-    {XKB_KEY_KP_2, 57401, 'u', KEY_KP_CHAR, '2', 0},
-    {XKB_KEY_KP_3, 57402, 'u', KEY_KP_CHAR, '3', 0},
-    {XKB_KEY_KP_4, 57403, 'u', KEY_KP_CHAR, '4', 0},
-    {XKB_KEY_KP_5, 57404, 'u', KEY_KP_CHAR, '5', 0},
-    {XKB_KEY_KP_6, 57405, 'u', KEY_KP_CHAR, '6', 0},
-    {XKB_KEY_KP_7, 57406, 'u', KEY_KP_CHAR, '7', 0},
-    {XKB_KEY_KP_8, 57407, 'u', KEY_KP_CHAR, '8', 0},
-    {XKB_KEY_KP_9, 57408, 'u', KEY_KP_CHAR, '9', 0},
     {XKB_KEY_KP_Decimal, 57409, 'u', KEY_KP_CHAR, '.', 0},
     {XKB_KEY_KP_Divide, 57410, 'u', KEY_KP_CHAR, '/', 0},
     {XKB_KEY_KP_Multiply, 57411, 'u', KEY_KP_CHAR, '*', 0},
@@ -158,26 +124,50 @@ static const struct functional special[] = {
     {XKB_KEY_KP_Begin, 57427, 'u', KEY_KP_NAV, 1, 'E'},
 };
 
+static char *put_u32(char *p, uint32_t v)
+{
+    char *s = p;
+    do {
+        *p++ = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v);
+    for (char *e = p - 1; s < e; s++, e--) {
+        char t = *s;
+        *s = *e;
+        *e = t;
+    }
+    return p;
+}
+
 static bool csi(mc_sink sink, void *ctx, unsigned code, char final, unsigned mods,
                 enum mc_action action, uint32_t shifted, uint32_t base)
 {
-    char bytes[80], alt[32] = "", event[8] = "";
-    if (shifted && base)
-        snprintf(alt, sizeof alt, ":%u:%u", shifted, base);
-    else if (shifted)
-        snprintf(alt, sizeof alt, ":%u", shifted);
-    else if (base)
-        snprintf(alt, sizeof alt, "::%u", base);
-    if (action != MC_PRESS)
-        snprintf(event, sizeof event, ":%u", (unsigned)action);
-    int n;
-    if (mods || action != MC_PRESS)
-        n = snprintf(bytes, sizeof bytes, "\033[%u%s;%u%s%c", code, alt, mods + 1, event, final);
-    else if (code == 1 && final != 'u')
-        n = snprintf(bytes, sizeof bytes, "\033[%c", final);
-    else
-        n = snprintf(bytes, sizeof bytes, "\033[%u%s%c", code, alt, final);
-    return n > 0 && (size_t)n < sizeof bytes && sink(ctx, bytes, (size_t)n);
+    char bytes[64];
+    char *p = bytes;
+    *p++ = '\033';
+    *p++ = '[';
+    if (mods || action != MC_PRESS || code != 1 || final == 'u') {
+        p = put_u32(p, code);
+        if (shifted || base) {
+            *p++ = ':';
+            if (shifted)
+                p = put_u32(p, shifted);
+            if (base) {
+                *p++ = ':';
+                p = put_u32(p, base);
+            }
+        }
+        if (mods || action != MC_PRESS) {
+            *p++ = ';';
+            p = put_u32(p, mods + 1);
+            if (action != MC_PRESS) {
+                *p++ = ':';
+                p = put_u32(p, (unsigned)action);
+            }
+        }
+    }
+    *p++ = final;
+    return sink(ctx, bytes, (size_t)(p - bytes));
 }
 
 static int legacy_ctrl_byte(const struct mc_key *key, unsigned key_mods)
@@ -199,6 +189,29 @@ static int legacy_ctrl_byte(const struct mc_key *key, unsigned key_mods)
     return -1;
 }
 
+static bool lookup_special(uint32_t sym, struct functional *out)
+{
+    if (sym < 0xfe00 || sym > 0xffff)
+        return false;
+    if (sym >= XKB_KEY_F13 && sym <= XKB_KEY_F35) {
+        *out = (struct functional){(uint16_t)sym, (uint16_t)(57376 + (sym - XKB_KEY_F13)), 'u',
+                                   KEY_FUNC, 0, 0};
+        return true;
+    }
+    if (sym >= XKB_KEY_KP_0 && sym <= XKB_KEY_KP_9) {
+        *out = (struct functional){(uint16_t)sym, (uint16_t)(57399 + (sym - XKB_KEY_KP_0)), 'u',
+                                   KEY_KP_CHAR, (uint8_t)('0' + (sym - XKB_KEY_KP_0)), 0};
+        return true;
+    }
+    for (size_t i = 0; i < sizeof special / sizeof *special; ++i) {
+        if (special[i].sym == sym) {
+            *out = special[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 bool mc_encode_key(const struct mc_key *key, unsigned flags, bool application_cursor, mc_sink sink,
                    void *ctx)
 {
@@ -209,82 +222,64 @@ bool mc_encode_key(const struct mc_key *key, unsigned flags, bool application_cu
     if (key->action == MC_RELEASE && !(flags & MC_EVENTS))
         return true;
     enum mc_action action = flags & MC_EVENTS ? key->action : MC_PRESS;
-    for (size_t i = 0; i < sizeof special / sizeof *special; ++i) {
-        const struct functional *f = &special[i];
-        if (f->sym != key->sym)
-            continue;
-        if (f->kind == KEY_MOD_ONLY)
-            return !all || csi(sink, ctx, f->code, f->final, kitty_mods, action, 0, 0);
-        if (f->kind == KEY_FUNC) {
-            if (!enhanced)
-                return true;
-            unsigned m = key_mods || all || action != MC_PRESS ? kitty_mods : 0;
-            return csi(sink, ctx, f->code, f->final, m, action, 0, 0);
-        }
-        if (f->kind == KEY_KP_CHAR) {
-            if (enhanced) {
-                unsigned m = key_mods || all || action != MC_PRESS ? kitty_mods : 0;
-                return csi(sink, ctx, f->code, f->final, m, action, 0, 0);
-            }
+
+    struct functional f;
+    if (lookup_special(key->sym, &f)) {
+        unsigned km = key_mods || all || action != MC_PRESS ? kitty_mods : 0;
+        if (f.kind == KEY_MOD_ONLY)
+            return !all || csi(sink, ctx, f.code, (char)f.final, kitty_mods, action, 0, 0);
+        if (f.kind == KEY_FUNC)
+            return !enhanced || csi(sink, ctx, f.code, (char)f.final, km, action, 0, 0);
+        if (f.kind == KEY_KP_CHAR) {
+            if (enhanced)
+                return csi(sink, ctx, f.code, (char)f.final, km, action, 0, 0);
             if (key->action == MC_RELEASE)
                 return true;
-            if (key_mods == MC_ALT) {
-                char pair[] = {27, (char)f->legacy_code};
-                return sink(ctx, pair, sizeof pair);
-            }
-            if (!key_mods || (key_mods == MC_SHIFT && f->legacy_code == '\r')) {
-                char ch = (char)f->legacy_code;
-                return sink(ctx, &ch, 1);
-            }
+            char out[2] = {27, (char)f.legacy_code};
+            if (key_mods == MC_ALT)
+                return sink(ctx, out, 2);
+            if (!key_mods || (key_mods == MC_SHIFT && f.legacy_code == '\r'))
+                return sink(ctx, out + 1, 1);
             return true;
         }
-        if (f->kind == KEY_KP_NAV) {
-            if (enhanced) {
-                unsigned m = key_mods || all || action != MC_PRESS ? kitty_mods : 0;
-                return csi(sink, ctx, f->code, f->final, m, action, 0, 0);
-            }
-            if (!key_mods && action == MC_PRESS && application_cursor && f->legacy_code == 1) {
-                char ss3[] = {27, 'O', f->legacy_final};
+        if (f.kind == KEY_KP_NAV) {
+            if (enhanced)
+                return csi(sink, ctx, f.code, (char)f.final, km, action, 0, 0);
+            if (!key_mods && action == MC_PRESS && application_cursor && f.legacy_code == 1) {
+                char ss3[] = {27, 'O', (char)f.legacy_final};
                 return sink(ctx, ss3, sizeof ss3);
             }
-            if (key->action == MC_RELEASE && !(flags & MC_EVENTS))
-                return true;
-            return csi(sink, ctx, f->legacy_code, f->legacy_final, key_mods, action, 0, 0);
+            return csi(sink, ctx, f.legacy_code, (char)f.legacy_final, key_mods, action, 0, 0);
         }
-        if (f->kind == KEY_CORE && !all) {
-            if (!key_mods && (f->code != 27 || !enhanced)) {
-                if (key->action == MC_RELEASE)
-                    return true;
-                char ch = (char)f->code;
-                return sink(ctx, &ch, 1);
+        if (f.kind == KEY_CORE && !all) {
+            if (!key_mods && (f.code != 27 || !enhanced)) {
+                char ch = (char)f.code;
+                return key->action == MC_RELEASE || sink(ctx, &ch, 1);
             }
             if (!enhanced) {
                 if (key->action == MC_RELEASE)
                     return true;
-                if (key_mods == MC_SHIFT && f->code == 9)
+                if (key_mods == MC_SHIFT && f.code == 9)
                     return sink(ctx, "\033[Z", 3);
-                if (key_mods == MC_ALT) {
-                    char pair[] = {27, (char)f->code};
-                    return sink(ctx, pair, sizeof pair);
+                char out[2] = {27, (char)f.code};
+                if (key_mods == MC_ALT)
+                    return sink(ctx, out, 2);
+                if (key_mods == MC_SHIFT && (f.code == 13 || f.code == 127))
+                    return sink(ctx, out + 1, 1);
+                if (f.code == 127 && (key_mods == MC_CTRL || key_mods == (MC_CTRL | MC_ALT))) {
+                    out[1] = '\010';
+                    return sink(ctx, (key_mods & MC_ALT) ? out : out + 1,
+                                (key_mods & MC_ALT) ? 2 : 1);
                 }
-                if (key_mods == MC_SHIFT && (f->code == 13 || f->code == 127)) {
-                    char ch = (char)f->code;
-                    return sink(ctx, &ch, 1);
-                }
-                if (key_mods == MC_CTRL && f->code == 127)
-                    return sink(ctx, "\010", 1);
-                if (key_mods == (MC_CTRL | MC_ALT) && f->code == 127)
-                    return sink(ctx, "\033\010", 2);
             }
         }
         if (!key_mods && action == MC_PRESS && !enhanced &&
             ((key->sym >= XKB_KEY_F1 && key->sym <= XKB_KEY_F4) ||
-             (application_cursor && f->code == 1))) {
-            char ss3[] = {27, 'O', f->sym == XKB_KEY_F3 ? 'R' : f->final};
+             (application_cursor && f.code == 1))) {
+            char ss3[] = {27, 'O', key->sym == XKB_KEY_F3 ? 'R' : (char)f.final};
             return sink(ctx, ss3, sizeof ss3);
         }
-        unsigned m = enhanced ? (key_mods || all || action != MC_PRESS ? kitty_mods : 0) : key_mods;
-        return csi(sink, ctx, f->code, f->final, m, action, 0, 0);
+        return csi(sink, ctx, f.code, (char)f.final, enhanced ? km : key_mods, action, 0, 0);
     }
 
     /* Printable input and composed text keep their normal UTF-8 encoding. */

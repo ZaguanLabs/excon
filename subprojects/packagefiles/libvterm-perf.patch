@@ -1,0 +1,1274 @@
+diff -ruN a/include/vterm.h b/include/vterm.h
+--- a/include/vterm.h	2026-12-26 23:18:29.742347264 +0100
++++ b/include/vterm.h	2026-12-26 22:56:10.923450450 +0100
+@@ -437,6 +437,7 @@
+   int (*resize)(int rows, int cols, VTermStateFields *fields, void *user);
+   int (*setlineinfo)(int row, const VTermLineInfo *newinfo, const VTermLineInfo *oldinfo, void *user);
+   int (*sb_clear)(void *user);
++  int (*putascii)(const char *bytes, int len, VTermPos pos, VTermGlyphInfo *info, void *user);
+ } VTermStateCallbacks;
+ 
+ typedef struct {
+@@ -602,6 +603,19 @@
+ 
+ int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCell *cell);
+ 
++typedef struct {
++  uint32_t chars[VTERM_MAX_CHARS_PER_CELL];
++  uint8_t fg[3], bg[3];
++  uint8_t width;
++  uint8_t attr;    /* bit0=bold, bit1=italic, bit2=reverse, bits3..4=underline */
++  uint8_t fg_ansi; /* 0..15 ANSI palette, 16 default fg, 255 RGB/256 */
++  uint8_t bg_ansi; /* 0..15 ANSI palette, 16 default bg, 255 RGB/256 */
++} VTermFastCell;
++
++int vterm_screen_row_active(const VTermScreen *screen, int row);
++int vterm_screen_get_row_span(const VTermScreen *screen, int row, int start_col, int end_col, VTermFastCell *out);
++int vterm_screen_capture_plain_ascii(const VTermScreen *screen, int row, char *out, int max_cols);
++
+ int vterm_screen_is_eol(const VTermScreen *screen, VTermPos pos);
+ 
+ /**
+diff -ruN a/src/encoding.c b/src/encoding.c
+--- a/src/encoding.c	2026-12-26 23:18:29.743011388 +0100
++++ b/src/encoding.c	2026-12-26 23:00:26.685313201 +0100
+@@ -185,16 +185,39 @@
+   .decode = &decode_usascii,
+ };
+ 
+-struct StaticTableEncoding {
+-  const VTermEncoding enc;
+-  const uint32_t chars[128];
++static void decode_uk(VTermEncoding *enc, void *data,
++                      uint32_t cp[], int *cpi, int cplen,
++                      const char bytes[], size_t *pos, size_t bytelen)
++{
++  (void)enc; (void)data;
++  int is_gr = bytes[*pos] & 0x80;
++
++  for(; *pos < bytelen && *cpi < cplen; (*pos)++) {
++    unsigned char c = bytes[*pos] ^ is_gr;
++
++    if(c < 0x20 || c == 0x7f || c >= 0x80)
++      return;
++
++    cp[(*cpi)++] = (c == 0x23) ? 0x00a3 : c;
++  }
++}
++
++static VTermEncoding encoding_uk = {
++  .decode = &decode_uk,
+ };
+ 
+-static void decode_table(VTermEncoding *enc, void *data,
+-                         uint32_t cp[], int *cpi, int cplen,
+-                         const char bytes[], size_t *pos, size_t bytelen)
++static const uint16_t dec_drawing_chars[31] = {
++  0x25C6, 0x2592, 0x2409, 0x240C, 0x240D, 0x240A, 0x00B0, 0x00B1,
++  0x2424, 0x240B, 0x2518, 0x2510, 0x250C, 0x2514, 0x253C, 0x23BA,
++  0x23BB, 0x2500, 0x23BC, 0x23BD, 0x251C, 0x2524, 0x2534, 0x252C,
++  0x2502, 0x2A7D, 0x2A7E, 0x03C0, 0x2260, 0x00A3, 0x00B7,
++};
++
++static void decode_decdrawing(VTermEncoding *enc, void *data,
++                              uint32_t cp[], int *cpi, int cplen,
++                              const char bytes[], size_t *pos, size_t bytelen)
+ {
+-  struct StaticTableEncoding *table = (struct StaticTableEncoding *)enc;
++  (void)enc; (void)data;
+   int is_gr = bytes[*pos] & 0x80;
+ 
+   for(; *pos < bytelen && *cpi < cplen; (*pos)++) {
+@@ -203,15 +226,13 @@
+     if(c < 0x20 || c == 0x7f || c >= 0x80)
+       return;
+ 
+-    if(table->chars[c])
+-      cp[(*cpi)++] = table->chars[c];
+-    else
+-      cp[(*cpi)++] = c;
++    cp[(*cpi)++] = (c >= 0x60 && c <= 0x7e) ? dec_drawing_chars[c - 0x60] : c;
+   }
+ }
+ 
+-#include "encoding/DECdrawing.inc"
+-#include "encoding/uk.inc"
++static VTermEncoding encoding_DECdrawing = {
++  .decode = &decode_decdrawing,
++};
+ 
+ static struct {
+   VTermEncodingType type;
+diff -ruN a/src/screen.c b/src/screen.c
+--- a/src/screen.c	2026-12-26 23:18:29.743259810 +0100
++++ b/src/screen.c	2026-12-26 23:16:49.132470225 +0100
+@@ -60,6 +60,7 @@
+ 
+   unsigned int global_reverse : 1;
+   unsigned int reflow : 1;
++  unsigned int altscreen_enabled : 1;
+ 
+   /* Primary and Altscreen. buffers[1] is lazily allocated as needed */
+   ScreenCell *buffers[2];
+@@ -85,20 +86,48 @@
+     return NULL;
+   if(col < 0 || col >= screen->cols)
+     return NULL;
+-  return screen->buffer + (screen->cols * row) + col;
++  return ((ScreenCell **)screen->buffer)[row] + col;
++}
++
++static inline uint16_t *buffer_used(ScreenCell *buf, int rows)
++{
++  return (uint16_t *)((char *)buf + sizeof(ScreenCell *) * (size_t)rows);
++}
++
++static inline size_t buffer_hdr_bytes(int rows)
++{
++  size_t raw = sizeof(ScreenCell *) * (size_t)rows + sizeof(uint16_t) * (size_t)rows;
++  return (raw + 7u) & ~(size_t)7u;
++}
++
++static inline bool is_default_blank_pen(const VTermScreen *screen, const ScreenPen *pen)
++{
++  return VTERM_COLOR_IS_DEFAULT_FG(&pen->fg) &&
++         VTERM_COLOR_IS_DEFAULT_BG(&pen->bg) &&
++         !pen->bold && !pen->italic && !pen->underline &&
++         !(pen->reverse ^ screen->global_reverse) &&
++         !pen->dwl && !pen->dhl;
+ }
+ 
+ static ScreenCell *alloc_buffer(VTermScreen *screen, int rows, int cols)
+ {
+-  ScreenCell *new_buffer = vterm_allocator_malloc(screen->vt, sizeof(ScreenCell) * rows * cols);
++  size_t hdr = buffer_hdr_bytes(rows);
++  char *raw = vterm_allocator_malloc(screen->vt, hdr + sizeof(ScreenCell) * (size_t)rows * (size_t)cols);
++  ScreenCell **ptrs = (ScreenCell **)raw;
++  uint16_t *used = buffer_used((ScreenCell *)raw, rows);
++  ScreenCell *cells = (ScreenCell *)(raw + hdr);
++  ScreenCell blank = { .chars = { 0 }, .pen = screen->pen };
++  uint16_t init_used = is_default_blank_pen(screen, &screen->pen) ? 0 : (uint16_t)cols;
+ 
+   for(int row = 0; row < rows; row++) {
+-    for(int col = 0; col < cols; col++) {
+-      clearcell(screen, &new_buffer[row * cols + col]);
+-    }
++    ScreenCell *r = cells + (size_t)row * (size_t)cols;
++    ptrs[row] = r;
++    used[row] = init_used;
++    for(int col = 0; col < cols; col++)
++      r[col] = blank;
+   }
+ 
+-  return new_buffer;
++  return (ScreenCell *)raw;
+ }
+ 
+ static void damagerect(VTermScreen *screen, VTermRect rect)
+@@ -139,6 +168,7 @@
+     }
+     break;
+ 
++#ifndef VTERM_NO_DAMAGE_SCROLL
+   case VTERM_DAMAGE_SCREEN:
+   case VTERM_DAMAGE_SCROLL:
+     /* Never emit damage event */
+@@ -148,6 +178,7 @@
+       rect_expand(&screen->damaged, &rect);
+     }
+     return;
++#endif
+ 
+   default:
+     DEBUG_LOG("TODO: Maybe merge damage for level %d\n", screen->damage_merge);
+@@ -203,6 +234,54 @@
+   cell->pen.dwl            = info->dwl;
+   cell->pen.dhl            = info->dhl;
+ 
++  uint16_t *used = buffer_used(screen->buffer, screen->rows);
++  int end_c = pos.col + info->width;
++  if(end_c > screen->cols)
++    end_c = screen->cols;
++  if(end_c > used[pos.row])
++    used[pos.row] = (uint16_t)end_c;
++
++  damagerect(screen, rect);
++
++  return 1;
++}
++
++#if defined(__GNUC__) && !defined(__clang__)
++#define VTERM_HOT __attribute__((hot, noinline, optimize("O3")))
++#elif defined(__GNUC__)
++#define VTERM_HOT __attribute__((hot, noinline))
++#else
++#define VTERM_HOT
++#endif
++
++static VTERM_HOT int putascii(const char *bytes, int len, VTermPos pos, VTermGlyphInfo *info, void *user)
++{
++  VTermScreen *screen = user;
++  if(pos.row < 0 || pos.row >= screen->rows || pos.col < 0 || pos.col + len > screen->cols)
++    return 0;
++
++  ScreenCell *cells = ((ScreenCell **)screen->buffer)[pos.row] + pos.col;
++  ScreenPen pen = screen->pen;
++  pen.protected_cell = info->protected_cell;
++  pen.dwl = info->dwl;
++  pen.dhl = info->dhl;
++
++  for(int i = 0; i < len; i++) {
++    cells[i].chars[0] = (unsigned char)bytes[i];
++    cells[i].chars[1] = 0;
++    cells[i].pen = pen;
++  }
++
++  uint16_t *used = buffer_used(screen->buffer, screen->rows);
++  if(pos.col + len > used[pos.row])
++    used[pos.row] = (uint16_t)(pos.col + len);
++
++  VTermRect rect = {
++    .start_row = pos.row,
++    .end_row   = pos.row + 1,
++    .start_col = pos.col,
++    .end_col   = pos.col + len,
++  };
+   damagerect(screen, rect);
+ 
+   return 1;
+@@ -210,11 +289,19 @@
+ 
+ static void sb_pushline_from_row(VTermScreen *screen, int row)
+ {
++#ifdef VTERM_NO_SB_BUFFER
++  (void)row;
++  (screen->callbacks->sb_pushline)(screen->cols, NULL, screen->cbdata);
++#else
++  if(!screen->sb_buffer)
++    screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * screen->cols);
++
+   VTermPos pos = { .row = row };
+   for(pos.col = 0; pos.col < screen->cols; pos.col++)
+     vterm_screen_get_cell(screen, pos, screen->sb_buffer + pos.col);
+ 
+   (screen->callbacks->sb_pushline)(screen->cols, screen->sb_buffer, screen->cbdata);
++#endif
+ }
+ 
+ static int moverect_internal(VTermRect dest, VTermRect src, void *user)
+@@ -236,6 +323,28 @@
+     return 1;
+   int cols = src.end_col - src.start_col;
+   int downward = src.start_row - dest.start_row;
++  int height = dest.end_row - dest.start_row;
++
++  /* O(rows) row-pointer rotation for full-width vertical scrolls. */
++  if(dest.start_col == 0 && src.start_col == 0 && cols == screen->cols &&
++     downward != 0 && (src.end_row - src.start_row) == height) {
++    int shift = downward > 0 ? downward : -downward;
++    if(shift <= 256) {
++      ScreenCell **ptrs = (ScreenCell **)screen->buffer;
++      uint16_t *used = buffer_used(screen->buffer, screen->rows);
++      ScreenCell *saved[256];
++      uint16_t saved_used[256];
++      int save_from = downward > 0 ? dest.start_row : dest.end_row - shift;
++      int save_to = downward > 0 ? dest.end_row : src.start_row;
++      memcpy(saved, &ptrs[save_from], (size_t)shift * sizeof(ScreenCell *));
++      memmove(&ptrs[dest.start_row], &ptrs[src.start_row], (size_t)height * sizeof(ScreenCell *));
++      memcpy(&ptrs[save_to], saved, (size_t)shift * sizeof(ScreenCell *));
++      memcpy(saved_used, &used[save_from], (size_t)shift * sizeof(uint16_t));
++      memmove(&used[dest.start_row], &used[src.start_row], (size_t)height * sizeof(uint16_t));
++      memcpy(&used[save_to], saved_used, (size_t)shift * sizeof(uint16_t));
++      return 1;
++    }
++  }
+ 
+   int init_row, test_row, inc_row;
+   if(downward < 0) {
+@@ -249,10 +358,14 @@
+     inc_row  = +1;
+   }
+ 
+-  for(int row = init_row; row != test_row; row += inc_row)
++  uint16_t *used = buffer_used(screen->buffer, screen->rows);
++  for(int row = init_row; row != test_row; row += inc_row) {
+     memmove(getcell(screen, row, dest.start_col),
+             getcell(screen, row + downward, src.start_col),
+             cols * sizeof(ScreenCell));
++    if(dest.end_col > used[row])
++      used[row] = (uint16_t)dest.end_col;
++  }
+ 
+   return 1;
+ }
+@@ -278,26 +391,50 @@
+ static int erase_internal(VTermRect rect, int selective, void *user)
+ {
+   VTermScreen *screen = user;
++  int r0 = rect.start_row < 0 ? 0 : rect.start_row;
++  int r1 = rect.end_row > screen->state->rows ? screen->state->rows : rect.end_row;
++  if(r1 > screen->rows) r1 = screen->rows;
++  int c0 = rect.start_col < 0 ? 0 : rect.start_col;
++  int c1 = rect.end_col > screen->cols ? screen->cols : rect.end_col;
++  if(c0 >= c1)
++    return 1;
+ 
+-  for(int row = rect.start_row; row < screen->state->rows && row < rect.end_row; row++) {
++  ScreenCell **ptrs = (ScreenCell **)screen->buffer;
++  uint16_t *used = buffer_used(screen->buffer, screen->rows);
++  for(int row = r0; row < r1; row++) {
+     const VTermLineInfo *info = vterm_state_get_lineinfo(screen->state, row);
+-
+-    for(int col = rect.start_col; col < rect.end_col; col++) {
+-      ScreenCell *cell = getcell(screen, row, col);
+-      if(!cell)
+-        continue;
+-
+-      if(selective && cell->pen.protected_cell)
+-        continue;
+-
+-      cell->chars[0] = 0;
+-      cell->pen = (ScreenPen){
++    ScreenCell *rc = ptrs[row];
++    ScreenCell blank = {
++      .chars = { 0 },
++      .pen = {
+         /* Only copy .fg and .bg; leave things like rv in reset state */
+         .fg = screen->pen.fg,
+         .bg = screen->pen.bg,
+-      };
+-      cell->pen.dwl = info->doublewidth;
+-      cell->pen.dhl = info->doubleheight;
++        .dwl = info->doublewidth,
++        .dhl = info->doubleheight,
++      },
++    };
++    bool def_blank = is_default_blank_pen(screen, &blank.pen);
++
++    if(!selective) {
++      int limit = (def_blank && c1 == screen->cols && used[row] < c1) ? (int)used[row] : c1;
++      for(int col = c0; col < limit; col++)
++        rc[col] = blank;
++      if(def_blank && c1 == screen->cols) {
++        if(c0 < used[row])
++          used[row] = (uint16_t)c0;
++      }
++      else if(!def_blank && c1 > used[row]) {
++        used[row] = (uint16_t)c1;
++      }
++    }
++    else {
++      for(int col = c0; col < c1; col++) {
++        if(!rc[col].pen.protected_cell)
++          rc[col] = blank;
++      }
++      if(!def_blank && c1 > used[row])
++        used[row] = (uint16_t)c1;
+     }
+   }
+ 
+@@ -323,6 +460,14 @@
+ {
+   VTermScreen *screen = user;
+ 
++#ifdef VTERM_NO_DAMAGE_SCROLL
++  vterm_scroll_rect(rect, downward, rightward,
++      moverect_internal, erase_internal, screen);
++  vterm_screen_flush_damage(screen);
++  vterm_scroll_rect(rect, downward, rightward,
++      moverect_user, erase_user, screen);
++  return 1;
++#else
+   if(screen->damage_merge != VTERM_DAMAGE_SCROLL) {
+     vterm_scroll_rect(rect, downward, rightward,
+         moverect_internal, erase_internal, screen);
+@@ -401,6 +546,7 @@
+   }
+ 
+   return 1;
++#endif
+ }
+ 
+ static int movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user)
+@@ -468,8 +614,12 @@
+ 
+   switch(prop) {
+   case VTERM_PROP_ALTSCREEN:
+-    if(val->boolean && !screen->buffers[BUFIDX_ALTSCREEN])
+-      return 0;
++    if(val->boolean) {
++      if(!screen->altscreen_enabled)
++        return 0;
++      if(!screen->buffers[BUFIDX_ALTSCREEN])
++        screen->buffers[BUFIDX_ALTSCREEN] = alloc_buffer(screen, screen->rows, screen->cols);
++    }
+ 
+     screen->buffer = val->boolean ? screen->buffers[BUFIDX_ALTSCREEN] : screen->buffers[BUFIDX_PRIMARY];
+     /* only send a damage event on disable; because during enable there's an
+@@ -504,15 +654,21 @@
+ 
+ /* How many cells are non-blank
+  * Returns the position of the first blank cell in the trailing blank end */
+-static int line_popcount(ScreenCell *buffer, int row, int rows, int cols)
++static int line_popcount(ScreenCell **old_ptrs, int row, int rows, int cols)
+ {
++  (void)rows;
++  ScreenCell *r = old_ptrs[row];
+   int col = cols - 1;
+-  while(col >= 0 && buffer[row * cols + col].chars[0] == 0)
++  while(col >= 0 && r[col].chars[0] == 0)
+     col--;
+   return col + 1;
+ }
+ 
++#ifdef VTERM_NO_REFLOW
++#define REFLOW 0
++#else
+ #define REFLOW (screen->reflow)
++#endif
+ 
+ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new_cols, bool active, VTermStateFields *statefields)
+ {
+@@ -520,9 +676,19 @@
+   int old_cols = screen->cols;
+ 
+   ScreenCell *old_buffer = screen->buffers[bufidx];
++  ScreenCell **old_ptrs = (ScreenCell **)old_buffer;
+   VTermLineInfo *old_lineinfo = statefields->lineinfos[bufidx];
+ 
+-  ScreenCell *new_buffer = vterm_allocator_malloc(screen->vt, sizeof(ScreenCell) * new_rows * new_cols);
++  size_t new_hdr = buffer_hdr_bytes(new_rows);
++  char *new_raw = vterm_allocator_malloc(screen->vt, new_hdr + sizeof(ScreenCell) * (size_t)new_rows * (size_t)new_cols);
++  ScreenCell **new_ptrs = (ScreenCell **)new_raw;
++  uint16_t *new_used = buffer_used((ScreenCell *)new_raw, new_rows);
++  ScreenCell *new_cells = (ScreenCell *)(new_raw + new_hdr);
++  for(int r = 0; r < new_rows; r++) {
++    new_ptrs[r] = new_cells + (size_t)r * (size_t)new_cols;
++    new_used[r] = (uint16_t)new_cols;
++  }
++  ScreenCell *new_buffer = (ScreenCell *)new_raw;
+   VTermLineInfo *new_lineinfo = vterm_allocator_malloc(screen->vt, sizeof(new_lineinfo[0]) * new_rows);
+ 
+   int old_row = old_rows - 1;
+@@ -553,7 +719,7 @@
+       if(REFLOW && row < (old_rows - 1) && old_lineinfo[row + 1].continuation)
+         width += old_cols;
+       else
+-        width += line_popcount(old_buffer, row, old_rows, old_cols);
++        width += line_popcount(old_ptrs, row, old_rows, old_cols);
+     }
+ 
+     if(final_blank_row == (new_row + 1) && width == 0)
+@@ -587,7 +753,7 @@
+       fprintf(stderr, "  scroll %d rows +%d downwards\n", rowcount, downwards);
+ #endif
+ 
+-      memmove(&new_buffer[downwards * new_cols], &new_buffer[0],   rowcount * new_cols * sizeof(ScreenCell));
++      memmove(&new_cells[downwards * new_cols], &new_cells[0],   rowcount * new_cols * sizeof(ScreenCell));
+       memmove(&new_lineinfo[downwards],          &new_lineinfo[0], rowcount            * sizeof(new_lineinfo[0]));
+ 
+       new_row += downwards;
+@@ -623,7 +789,7 @@
+ 
+       while(count) {
+         /* TODO: This could surely be done a lot faster by memcpy()'ing the entire range */
+-        new_buffer[new_row * new_cols + new_col] = old_buffer[old_row * old_cols + old_col];
++        new_cells[new_row * new_cols + new_col] = old_ptrs[old_row][old_col];
+ 
+         if(old_cursor.row == old_row && old_cursor.col == old_col)
+           new_cursor.row = new_row, new_cursor.col = new_col;
+@@ -644,10 +810,10 @@
+       }
+ 
+       if(new_col > 0 && old_row <= old_row_end && old_col < old_cols &&
+-         old_buffer[old_row * old_cols + old_col].chars[0] == (uint32_t)-1)
+-        clearcell(screen, &new_buffer[new_row * new_cols + new_col - 1]);
+-      if(new_col > 0 && new_buffer[new_row * new_cols].chars[0] == (uint32_t)-1)
+-        clearcell(screen, &new_buffer[new_row * new_cols]);
++         old_ptrs[old_row][old_col].chars[0] == (uint32_t)-1)
++        clearcell(screen, &new_cells[new_row * new_cols + new_col - 1]);
++      if(new_col > 0 && new_cells[new_row * new_cols].chars[0] == (uint32_t)-1)
++        clearcell(screen, &new_cells[new_row * new_cols]);
+ 
+       if(old_cursor.row == old_row && old_cursor.col >= old_col) {
+         new_cursor.row = new_row, new_cursor.col = (old_cursor.col - old_col + new_col);
+@@ -656,7 +822,7 @@
+       }
+ 
+       while(new_col < new_cols) {
+-        clearcell(screen, &new_buffer[new_row * new_cols + new_col]);
++        clearcell(screen, &new_cells[new_row * new_cols + new_col]);
+         new_col++;
+       }
+ 
+@@ -689,9 +855,12 @@
+     if(active)
+       statefields->pos.row -= (old_row + 1);
+   }
++#ifndef VTERM_NO_SB_POPLINE
+   if(new_row >= 0 && bufidx == BUFIDX_PRIMARY &&
+       screen->callbacks && screen->callbacks->sb_popline) {
+     /* Try to backfill rows by popping scrollback buffer */
++    if(!screen->sb_buffer)
++      screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * (new_cols > old_cols ? new_cols : old_cols));
+     while(new_row >= 0) {
+       if(!(screen->callbacks->sb_popline(old_cols, screen->sb_buffer, screen->cbdata)))
+         break;
+@@ -699,7 +868,7 @@
+       VTermPos pos = { .row = new_row };
+       for(pos.col = 0; pos.col < old_cols && pos.col < new_cols; pos.col += screen->sb_buffer[pos.col].width) {
+         VTermScreenCell *src = &screen->sb_buffer[pos.col];
+-        ScreenCell *dst = &new_buffer[pos.row * new_cols + pos.col];
++        ScreenCell *dst = &new_cells[pos.row * new_cols + pos.col];
+ 
+         for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
+           dst->chars[i] = src->chars[i];
+@@ -725,24 +894,25 @@
+           (dst + 1)->chars[0] = (uint32_t) -1;
+       }
+       for( ; pos.col < new_cols; pos.col++)
+-        clearcell(screen, &new_buffer[pos.row * new_cols + pos.col]);
++        clearcell(screen, &new_cells[pos.row * new_cols + pos.col]);
+       new_row--;
+ 
+       if(active)
+         statefields->pos.row++;
+     }
+   }
++#endif
+   if(new_row >= 0) {
+     /* Scroll new rows back up to the top and fill in blanks at the bottom */
+     int moverows = new_rows - new_row - 1;
+-    memmove(&new_buffer[0], &new_buffer[(new_row + 1) * new_cols], moverows * new_cols * sizeof(ScreenCell));
++    memmove(&new_cells[0], &new_cells[(new_row + 1) * new_cols], moverows * new_cols * sizeof(ScreenCell));
+     memmove(&new_lineinfo[0], &new_lineinfo[new_row + 1], moverows * sizeof(new_lineinfo[0]));
+ 
+     new_cursor.row -= (new_row + 1);
+ 
+     for(new_row = moverows; new_row < new_rows; new_row++) {
+       for(int col = 0; col < new_cols; col++)
+-        clearcell(screen, &new_buffer[new_row * new_cols + col]);
++        clearcell(screen, &new_cells[new_row * new_cols + col]);
+       new_lineinfo[new_row] = (VTermLineInfo){ 0 };
+     }
+   }
+@@ -768,13 +938,13 @@
+   int old_rows = screen->rows;
+   int old_cols = screen->cols;
+ 
+-  if(new_cols > old_cols) {
++#if !defined(VTERM_NO_SB_BUFFER) || !defined(VTERM_NO_SB_POPLINE)
++  if(new_cols > old_cols && screen->sb_buffer) {
+     /* Ensure that ->sb_buffer is large enough for a new or and old row */
+-    if(screen->sb_buffer)
+-      vterm_allocator_free(screen->vt, screen->sb_buffer);
+-
++    vterm_allocator_free(screen->vt, screen->sb_buffer);
+     screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * new_cols);
+   }
++#endif
+ 
+   resize_buffer(screen, 0, new_rows, new_cols, !altscreen_active, fields);
+   if(screen->buffers[BUFIDX_ALTSCREEN])
+@@ -796,12 +966,12 @@
+   screen->rows = new_rows;
+   screen->cols = new_cols;
+ 
+-  if(new_cols <= old_cols) {
+-    if(screen->sb_buffer)
+-      vterm_allocator_free(screen->vt, screen->sb_buffer);
+-
++#if !defined(VTERM_NO_SB_BUFFER) || !defined(VTERM_NO_SB_POPLINE)
++  if(new_cols <= old_cols && screen->sb_buffer) {
++    vterm_allocator_free(screen->vt, screen->sb_buffer);
+     screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * new_cols);
+   }
++#endif
+ 
+   /* TODO: Maaaaybe we can optimise this if there's no reflow happening */
+   damagescreen(screen);
+@@ -818,6 +988,8 @@
+ 
+   if(newinfo->doublewidth != oldinfo->doublewidth ||
+      newinfo->doubleheight != oldinfo->doubleheight) {
++    uint16_t *used = buffer_used(screen->buffer, screen->rows);
++    used[row] = (uint16_t)screen->cols;
+     for(int col = 0; col < screen->cols; col++) {
+       ScreenCell *cell = getcell(screen, row, col);
+       cell->pen.dwl = newinfo->doublewidth;
+@@ -864,6 +1036,7 @@
+   .resize      = &resize,
+   .setlineinfo = &setlineinfo,
+   .sb_clear    = &sb_clear,
++  .putascii    = &putascii,
+ };
+ 
+ static VTermScreen *screen_new(VTerm *vt)
+@@ -889,6 +1062,7 @@
+ 
+   screen->global_reverse = false;
+   screen->reflow = false;
++  screen->altscreen_enabled = false;
+ 
+   screen->callbacks = NULL;
+   screen->cbdata    = NULL;
+@@ -897,7 +1071,7 @@
+ 
+   screen->buffer = screen->buffers[BUFIDX_PRIMARY];
+ 
+-  screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * cols);
++  screen->sb_buffer = NULL;
+ 
+   vterm_state_set_callbacks(screen->state, &state_cbs, screen);
+ 
+@@ -910,7 +1084,8 @@
+   if(screen->buffers[BUFIDX_ALTSCREEN])
+     vterm_allocator_free(screen->vt, screen->buffers[BUFIDX_ALTSCREEN]);
+ 
+-  vterm_allocator_free(screen->vt, screen->sb_buffer);
++  if(screen->sb_buffer)
++    vterm_allocator_free(screen->vt, screen->sb_buffer);
+ 
+   vterm_allocator_free(screen->vt, screen);
+ }
+@@ -1056,14 +1231,151 @@
+   vterm_screen_enable_reflow(screen, reflow);
+ }
+ 
+-void vterm_screen_enable_altscreen(VTermScreen *screen, int altscreen)
++int vterm_screen_row_active(const VTermScreen *screen, int row)
+ {
+-  if(!screen->buffers[BUFIDX_ALTSCREEN] && altscreen) {
+-    int rows, cols;
+-    vterm_get_size(screen->vt, &rows, &cols);
++  if(row < 0 || row >= screen->rows)
++    return 0;
++  const ScreenCell *rc = ((ScreenCell **)screen->buffer)[row];
++  int grev = screen->global_reverse;
++  int active = grev ? screen->cols : (int)buffer_used(screen->buffer, screen->rows)[row];
++  if(active > screen->cols)
++    active = screen->cols;
++  while(active > 0) {
++    const ScreenCell *c = &rc[active - 1];
++    if(c->chars[0] != 0 ||
++       !VTERM_COLOR_IS_DEFAULT_FG(&c->pen.fg) ||
++       !VTERM_COLOR_IS_DEFAULT_BG(&c->pen.bg) ||
++       c->pen.bold || c->pen.italic || c->pen.underline ||
++       (c->pen.reverse ^ grev))
++      break;
++    active--;
++  }
++  return active;
++}
+ 
+-    screen->buffers[BUFIDX_ALTSCREEN] = alloc_buffer(screen, rows, cols);
++VTERM_HOT int vterm_screen_capture_plain_ascii(const VTermScreen *screen, int row, char *out, int max_cols)
++{
++  if(row < 0 || row >= screen->rows || screen->global_reverse)
++    return -1;
++  int lim = (int)buffer_used(screen->buffer, screen->rows)[row];
++  if(lim > screen->cols)
++    lim = screen->cols;
++  if(lim > max_cols)
++    return -1;
++  const ScreenCell *rc = ((ScreenCell **)screen->buffer)[row];
++  int last = 0;
++  for(int col = 0; col < lim; col++) {
++    const ScreenCell *c = &rc[col];
++    if(!VTERM_COLOR_IS_DEFAULT_FG(&c->pen.fg) ||
++       !VTERM_COLOR_IS_DEFAULT_BG(&c->pen.bg) ||
++       c->pen.bold || c->pen.italic || c->pen.reverse || c->pen.underline)
++      return -1;
++    uint32_t ch = c->chars[0];
++    if(!ch) {
++      out[col] = ' ';
++    }
++    else if(ch < 0x80 && !c->chars[1]) {
++      out[col] = (char)ch;
++      last = col + 1;
++    }
++    else {
++      return -1;
++    }
+   }
++  return last;
++}
++
++#ifdef __GNUC__
++__attribute__((noinline))
++#endif
++static void resolve_fast_color(const VTermState *state, const VTermColor *col, bool is_fg,
++                               uint8_t rgb[3], uint8_t *ansi)
++{
++  if(is_fg ? VTERM_COLOR_IS_DEFAULT_FG(col) : VTERM_COLOR_IS_DEFAULT_BG(col)) {
++    const VTermColor *def = is_fg ? &state->default_fg : &state->default_bg;
++    *ansi = 16;
++    if(VTERM_COLOR_IS_RGB(def)) {
++      rgb[0] = def->rgb.red;
++      rgb[1] = def->rgb.green;
++      rgb[2] = def->rgb.blue;
++      return;
++    }
++  }
++  else if(VTERM_COLOR_IS_RGB(col)) {
++    *ansi = 255;
++    rgb[0] = col->rgb.red;
++    rgb[1] = col->rgb.green;
++    rgb[2] = col->rgb.blue;
++    return;
++  }
++  else if(VTERM_COLOR_IS_INDEXED(col) && col->indexed.idx < 16) {
++    uint8_t idx = col->indexed.idx;
++    *ansi = idx;
++    rgb[0] = state->colors[idx].rgb.red;
++    rgb[1] = state->colors[idx].rgb.green;
++    rgb[2] = state->colors[idx].rgb.blue;
++    return;
++  }
++  *ansi = 255;
++  VTermColor tmp = *col;
++  vterm_state_convert_color_to_rgb(state, &tmp);
++  rgb[0] = tmp.rgb.red;
++  rgb[1] = tmp.rgb.green;
++  rgb[2] = tmp.rgb.blue;
++}
++
++int vterm_screen_get_row_span(const VTermScreen *screen, int row, int start_col, int end_col, VTermFastCell *out)
++{
++  if(row < 0 || row >= screen->rows || start_col < 0 || end_col > screen->cols || start_col > end_col)
++    return 0;
++  const ScreenCell *rc = ((ScreenCell **)screen->buffer)[row];
++  const VTermState *state = screen->state;
++  int grev = screen->global_reverse;
++  VTermColor raw_fg = { 0 }, raw_bg = { 0 };
++  uint8_t fg_rgb[3] = { 0 }, bg_rgb[3] = { 0 };
++  uint8_t fg_ansi = 255, bg_ansi = 255;
++  bool have_raw = false;
++
++  for(int col = start_col; col < end_col; col++) {
++    const ScreenCell *c = &rc[col];
++    VTermFastCell *dst = &out[col - start_col];
++    if(!have_raw || !vterm_color_is_equal(&c->pen.fg, &raw_fg)) {
++      raw_fg = c->pen.fg;
++      resolve_fast_color(state, &raw_fg, true, fg_rgb, &fg_ansi);
++    }
++    if(!have_raw || !vterm_color_is_equal(&c->pen.bg, &raw_bg)) {
++      raw_bg = c->pen.bg;
++      resolve_fast_color(state, &raw_bg, false, bg_rgb, &bg_ansi);
++    }
++    have_raw = true;
++
++    memset(dst->chars, 0, sizeof dst->chars);
++    uint32_t c0 = c->chars[0];
++    if(c0 == (uint32_t)-1) {
++      dst->width = 0;
++    }
++    else {
++      dst->width = (col + 1 < screen->cols && rc[col + 1].chars[0] == (uint32_t)-1) ? 2 : 1;
++      if(c0) {
++        dst->chars[0] = c0;
++        if(c->chars[1])
++          for(int i = 1; i < VTERM_MAX_CHARS_PER_CELL && c->chars[i]; i++)
++            dst->chars[i] = c->chars[i];
++      }
++    }
++    memcpy(dst->fg, fg_rgb, 3);
++    memcpy(dst->bg, bg_rgb, 3);
++    dst->attr = (uint8_t)(c->pen.bold | (c->pen.italic << 1) |
++                          ((c->pen.reverse ^ grev) << 2) | (c->pen.underline << 3));
++    dst->fg_ansi = fg_ansi;
++    dst->bg_ansi = bg_ansi;
++  }
++  return 1;
++}
++
++void vterm_screen_enable_altscreen(VTermScreen *screen, int altscreen)
++{
++  screen->altscreen_enabled = !!altscreen;
+ }
+ 
+ void vterm_screen_set_callbacks(VTermScreen *screen, const VTermScreenCallbacks *callbacks, void *user)
+@@ -1089,12 +1401,14 @@
+ 
+ void vterm_screen_flush_damage(VTermScreen *screen)
+ {
++#ifndef VTERM_NO_DAMAGE_SCROLL
+   if(screen->pending_scrollrect.start_row != -1) {
+     vterm_scroll_rect(screen->pending_scrollrect, screen->pending_scroll_downward, screen->pending_scroll_rightward,
+         moverect_user, erase_user, screen);
+ 
+     screen->pending_scrollrect.start_row = -1;
+   }
++#endif
+ 
+   if(screen->damaged.start_row != -1) {
+     if(screen->callbacks && screen->callbacks->damage)
+@@ -1175,14 +1489,18 @@
+ 
+ static void reset_default_colours(VTermScreen *screen, ScreenCell *buffer)
+ {
+-  for(int row = 0; row <= screen->rows - 1; row++)
++  ScreenCell **ptrs = (ScreenCell **)buffer;
++  uint16_t *used = buffer_used(buffer, screen->rows);
++  for(int row = 0; row <= screen->rows - 1; row++) {
++    used[row] = (uint16_t)screen->cols;
+     for(int col = 0; col <= screen->cols - 1; col++) {
+-      ScreenCell *cell = &buffer[row * screen->cols + col];
++      ScreenCell *cell = &ptrs[row][col];
+       if(VTERM_COLOR_IS_DEFAULT_FG(&cell->pen.fg))
+         cell->pen.fg = screen->pen.fg;
+       if(VTERM_COLOR_IS_DEFAULT_BG(&cell->pen.bg))
+         cell->pen.bg = screen->pen.bg;
+     }
++  }
+ }
+ 
+ void vterm_screen_set_default_colors(VTermScreen *screen, const VTermColor *default_fg, const VTermColor *default_bg)
+diff -ruN a/src/state.c b/src/state.c
+--- a/src/state.c	2026-12-26 23:18:29.743380741 +0100
++++ b/src/state.c	2026-12-26 23:17:30.562772064 +0100
+@@ -95,6 +95,7 @@
+   state->encoding_utf8.enc = vterm_lookup_encoding(ENC_UTF8, 'u');
+   if(*state->encoding_utf8.enc->init)
+     (*state->encoding_utf8.enc->init)(state->encoding_utf8.enc, state->encoding_utf8.data);
++  state->encoding_ascii = vterm_lookup_encoding(ENC_SINGLE_94, 'B');
+ 
+   return state;
+ }
+@@ -280,8 +281,61 @@
+ {
+   VTermState *state = user;
+ 
++  if(!len)
++    return 0;
++
+   VTermPos oldpos = state->pos;
+ 
++  /* Fast batch path for printable US-ASCII runs (the common terminal case). */
++  if(!state->gsingle_set && !state->mode.insert &&
++     state->encoding[state->gl_set].enc == state->encoding_ascii &&
++     state->callbacks && state->callbacks->putascii &&
++     !(state->lineinfo[state->pos.row].doublewidth | state->lineinfo[state->pos.row].doubleheight) &&
++     (unsigned char)bytes[0] >= 0x20 && (unsigned char)bytes[0] < 0x7f) {
++    size_t maxrun = len > 4096 ? 4096 : len;
++    size_t run = 1;
++    while(run < maxrun && (unsigned char)bytes[run] >= 0x20 && (unsigned char)bytes[run] < 0x7f)
++      run++;
++    size_t off = 0;
++    while(off < run) {
++      if(state->at_phantom || state->pos.col >= state->cols) {
++        linefeed(state);
++        state->pos.col = 0;
++        state->at_phantom = 0;
++        state->lineinfo[state->pos.row].continuation = 1;
++        if(state->lineinfo[state->pos.row].doublewidth | state->lineinfo[state->pos.row].doubleheight)
++          break;
++      }
++      int avail = state->cols - state->pos.col;
++      int chunk = (run - off > (size_t)avail) ? avail : (int)(run - off);
++      VTermGlyphInfo info = {
++        .protected_cell = state->protected_cell,
++        .dwl = 0,
++        .dhl = 0,
++      };
++      (*state->callbacks->putascii)(bytes + off, chunk, state->pos, &info, state->cbdata);
++      off += (size_t)chunk;
++      int end_col = state->pos.col + chunk;
++      state->combine_pos.row = state->pos.row;
++      state->combine_pos.col = end_col - 1;
++      if(end_col >= state->cols) {
++        state->pos.col = state->cols - 1;
++        if(state->mode.autowrap)
++          state->at_phantom = 1;
++      }
++      else {
++        state->pos.col = end_col;
++      }
++    }
++    if(off > 0) {
++      state->combine_chars[0] = (uint32_t)(unsigned char)bytes[off - 1];
++      state->combine_chars[1] = 0;
++      state->combine_width = 1;
++    }
++    updatecursor(state, &oldpos, 0);
++    return (int)off;
++  }
++
+   uint32_t *codepoints = (uint32_t *)(state->vt->tmpbuffer);
+   size_t maxpoints = (state->vt->tmpbuffer_len) / sizeof(uint32_t);
+ 
+@@ -1631,6 +1685,7 @@
+   return 0;
+ }
+ 
++#ifndef VTERM_NO_SELECTION
+ static uint8_t unbase64one(char c)
+ {
+   if(c >= 'A' && c <= 'Z')
+@@ -1806,6 +1861,7 @@
+       state->tmp.selection.recvpartial = (n << 24) | x;
+   }
+ }
++#endif
+ 
+ static int on_osc(int command, VTermStringFragment frag, void *user)
+ {
+@@ -1826,9 +1882,10 @@
+       return 1;
+ 
+     case 52:
++#ifndef VTERM_NO_SELECTION
+       if(state->selection.callbacks)
+         osc_selection(state, frag);
+-
++#endif
+       return 1;
+ 
+     default:
+@@ -1866,26 +1923,37 @@
+       int argc = vterm_state_getpen(state, args, sizeof(args)/sizeof(args[0]));
+       size_t cur = 0;
+ 
+-      cur += snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+-          vt->mode.ctrl8bit ? "\x90" "1$r" : ESC_S "P" "1$r"); // DCS 1$r ...
+-      if(cur >= vt->tmpbuffer_len)
++      if(vt->tmpbuffer_len < 8)
+         return;
++      if(vt->mode.ctrl8bit)
++        vt->tmpbuffer[cur++] = (char)C1_DCS;
++      else {
++        vt->tmpbuffer[cur++] = 0x1b;
++        vt->tmpbuffer[cur++] = 'P';
++      }
++      memcpy(vt->tmpbuffer + cur, "1$r", 3);
++      cur += 3;
+ 
+       for(int argi = 0; argi < argc; argi++) {
+-        cur += snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
++        int n = snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+             argi == argc - 1             ? "%ld" :
+             CSI_ARG_HAS_MORE(args[argi]) ? "%ld:" :
+                                            "%ld;",
+             CSI_ARG(args[argi]));
+-        if(cur >= vt->tmpbuffer_len)
++        if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+           return;
++        cur += (size_t)n;
+       }
+ 
+-      cur += snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+-          vt->mode.ctrl8bit ? "m" "\x9C" : "m" ESC_S "\\"); // ... m ST
+-      if(cur >= vt->tmpbuffer_len)
++      if(cur + 3 > vt->tmpbuffer_len)
+         return;
+-
++      vt->tmpbuffer[cur++] = 'm';
++      if(vt->mode.ctrl8bit)
++        vt->tmpbuffer[cur++] = (char)0x9c;
++      else {
++        vt->tmpbuffer[cur++] = 0x1b;
++        vt->tmpbuffer[cur++] = '\\';
++      }
+       vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
+       return;
+     }
+@@ -1985,24 +2053,17 @@
+   VTermPos oldpos = state->pos;
+ 
+   if(cols != state->cols) {
+-    unsigned char *newtabstops = vterm_allocator_malloc(state->vt, (cols + 7) / 8);
+-
+-    /* TODO: This can all be done much more efficiently bytewise */
+-    int col;
+-    for(col = 0; col < state->cols && col < cols; col++) {
+-      unsigned char mask = 1 << (col & 7);
+-      if(state->tabstops[col >> 3] & mask)
+-        newtabstops[col >> 3] |= mask;
+-      else
+-        newtabstops[col >> 3] &= ~mask;
+-      }
+-
+-    for( ; col < cols; col++) {
+-      unsigned char mask = 1 << (col & 7);
+-      if(col % 8 == 0)
+-        newtabstops[col >> 3] |= mask;
+-      else
+-        newtabstops[col >> 3] &= ~mask;
++    int nbytes = (cols + 7) / 8;
++    unsigned char *newtabstops = vterm_allocator_malloc(state->vt, nbytes);
++    memset(newtabstops, 0x01, (size_t)nbytes);
++
++    int copy_cols = state->cols < cols ? state->cols : cols;
++    int full = copy_cols >> 3;
++    if(full)
++      memcpy(newtabstops, state->tabstops, (size_t)full);
++    if(copy_cols & 7) {
++      unsigned char mask = (unsigned char)((1u << (copy_cols & 7)) - 1u);
++      newtabstops[full] = (unsigned char)((newtabstops[full] & ~mask) | (state->tabstops[full] & mask));
+     }
+ 
+     vterm_allocator_free(state->vt, state->tabstops);
+diff -ruN a/src/unicode.c b/src/unicode.c
+--- a/src/unicode.c	2023-08-03 20:43:52.000000000 +0200
++++ b/src/unicode.c	2026-12-26 23:03:32.262664789 +0100
+@@ -68,13 +68,18 @@
+  */
+ 
+ struct interval {
+-  int first;
+-  int last;
++  uint32_t first;
++  uint32_t last;
+ };
+ 
+-/* sorted list of non-overlapping intervals of non-spacing characters */
++struct interval16 {
++  uint16_t first;
++  uint16_t last;
++};
++
++/* sorted list of non-overlapping intervals of non-spacing characters (BMP) */
+ /* generated by "uniset +cat=Me +cat=Mn +cat=Cf -00AD +1160-11FF +200B c" */
+-static const struct interval combining[] = {
++static const struct interval16 combining_bmp[] = {
+   { 0x0300, 0x036F }, { 0x0483, 0x0486 }, { 0x0488, 0x0489 },
+   { 0x0591, 0x05BD }, { 0x05BF, 0x05BF }, { 0x05C1, 0x05C2 },
+   { 0x05C4, 0x05C5 }, { 0x05C7, 0x05C7 }, { 0x0600, 0x0603 },
+@@ -117,7 +122,10 @@
+   { 0x206A, 0x206F }, { 0x20D0, 0x20EF }, { 0x302A, 0x302F },
+   { 0x3099, 0x309A }, { 0xA806, 0xA806 }, { 0xA80B, 0xA80B },
+   { 0xA825, 0xA826 }, { 0xFB1E, 0xFB1E }, { 0xFE00, 0xFE0F },
+-  { 0xFE20, 0xFE23 }, { 0xFEFF, 0xFEFF }, { 0xFFF9, 0xFFFB },
++  { 0xFE20, 0xFE23 }, { 0xFEFF, 0xFEFF }, { 0xFFF9, 0xFFFB }
++};
++
++static const struct interval combining_astral[] = {
+   { 0x10A01, 0x10A03 }, { 0x10A05, 0x10A06 }, { 0x10A0C, 0x10A0F },
+   { 0x10A38, 0x10A3A }, { 0x10A3F, 0x10A3F }, { 0x1D167, 0x1D169 },
+   { 0x1D173, 0x1D182 }, { 0x1D185, 0x1D18B }, { 0x1D1AA, 0x1D1AD },
+@@ -146,6 +154,31 @@
+   return 0;
+ }
+ 
++static int bisearch16(uint32_t ucs, const struct interval16 *table, int max) {
++  int min = 0;
++  int mid;
++
++  if (ucs < table[0].first || ucs > table[max].last)
++    return 0;
++  while (max >= min) {
++    mid = (min + max) / 2;
++    if (ucs > table[mid].last)
++      min = mid + 1;
++    else if (ucs < table[mid].first)
++      max = mid - 1;
++    else
++      return 1;
++  }
++
++  return 0;
++}
++
++static int is_combining_ucs(uint32_t ucs) {
++  if (ucs < 0x10000)
++    return bisearch16(ucs, combining_bmp, sizeof(combining_bmp) / sizeof(combining_bmp[0]) - 1);
++  return bisearch(ucs, combining_astral, sizeof(combining_astral) / sizeof(combining_astral[0]) - 1);
++}
++
+ 
+ /* The following two functions define the column width of an ISO 10646
+  * character as follows:
+@@ -189,8 +222,7 @@
+     return -1;
+ 
+   /* binary search in table of non-spacing characters */
+-  if (bisearch(ucs, combining,
+-               sizeof(combining) / sizeof(struct interval) - 1))
++  if (is_combining_ucs(ucs))
+     return 0;
+ 
+   /* if we arrive here, ucs is not a combining or C0/C1 control character */
+@@ -295,13 +327,46 @@
+ // ################################
+ // ### The rest added by Paul Evans
+ 
+-static const struct interval fullwidth[] = {
+-#include "fullwidth.inc"
++static const struct interval16 fullwidth_bmp[] = {
++  { 0x1100, 0x115f }, { 0x231a, 0x231b }, { 0x2329, 0x232a }, { 0x23e9, 0x23ec },
++  { 0x23f0, 0x23f0 }, { 0x23f3, 0x23f3 }, { 0x25fd, 0x25fe }, { 0x2614, 0x2615 },
++  { 0x2648, 0x2653 }, { 0x267f, 0x267f }, { 0x2693, 0x2693 }, { 0x26a1, 0x26a1 },
++  { 0x26aa, 0x26ab }, { 0x26bd, 0x26be }, { 0x26c4, 0x26c5 }, { 0x26ce, 0x26ce },
++  { 0x26d4, 0x26d4 }, { 0x26ea, 0x26ea }, { 0x26f2, 0x26f3 }, { 0x26f5, 0x26f5 },
++  { 0x26fa, 0x26fa }, { 0x26fd, 0x26fd }, { 0x2705, 0x2705 }, { 0x270a, 0x270b },
++  { 0x2728, 0x2728 }, { 0x274c, 0x274c }, { 0x274e, 0x274e }, { 0x2753, 0x2755 },
++  { 0x2757, 0x2757 }, { 0x2795, 0x2797 }, { 0x27b0, 0x27b0 }, { 0x27bf, 0x27bf },
++  { 0x2b1b, 0x2b1c }, { 0x2b50, 0x2b50 }, { 0x2b55, 0x2b55 }, { 0x2e80, 0x2e99 },
++  { 0x2e9b, 0x2ef3 }, { 0x2f00, 0x2fd5 }, { 0x2ff0, 0x2ffb }, { 0x3000, 0x303e },
++  { 0x3041, 0x3096 }, { 0x3099, 0x30ff }, { 0x3105, 0x312f }, { 0x3131, 0x318e },
++  { 0x3190, 0x31ba }, { 0x31c0, 0x31e3 }, { 0x31f0, 0x321e }, { 0x3220, 0x3247 },
++  { 0x3250, 0x4dbf }, { 0x4e00, 0xa48c }, { 0xa490, 0xa4c6 }, { 0xa960, 0xa97c },
++  { 0xac00, 0xd7a3 }, { 0xf900, 0xfaff }, { 0xfe10, 0xfe19 }, { 0xfe30, 0xfe52 },
++  { 0xfe54, 0xfe66 }, { 0xfe68, 0xfe6b }, { 0xff01, 0xff60 }, { 0xffe0, 0xffe6 }
++};
++
++static const struct interval fullwidth_astral[] = {
++  { 0x16fe0, 0x16fe3 }, { 0x17000, 0x187f7 }, { 0x18800, 0x18af2 }, { 0x1b000, 0x1b11e },
++  { 0x1b150, 0x1b152 }, { 0x1b164, 0x1b167 }, { 0x1b170, 0x1b2fb }, { 0x1f004, 0x1f004 },
++  { 0x1f0cf, 0x1f0cf }, { 0x1f18e, 0x1f18e }, { 0x1f191, 0x1f19a }, { 0x1f200, 0x1f202 },
++  { 0x1f210, 0x1f23b }, { 0x1f240, 0x1f248 }, { 0x1f250, 0x1f251 }, { 0x1f260, 0x1f265 },
++  { 0x1f300, 0x1f320 }, { 0x1f32d, 0x1f335 }, { 0x1f337, 0x1f37c }, { 0x1f37e, 0x1f393 },
++  { 0x1f3a0, 0x1f3ca }, { 0x1f3cf, 0x1f3d3 }, { 0x1f3e0, 0x1f3f0 }, { 0x1f3f4, 0x1f3f4 },
++  { 0x1f3f8, 0x1f43e }, { 0x1f440, 0x1f440 }, { 0x1f442, 0x1f4fc }, { 0x1f4ff, 0x1f53d },
++  { 0x1f54b, 0x1f54e }, { 0x1f550, 0x1f567 }, { 0x1f57a, 0x1f57a }, { 0x1f595, 0x1f596 },
++  { 0x1f5a4, 0x1f5a4 }, { 0x1f5fb, 0x1f64f }, { 0x1f680, 0x1f6c5 }, { 0x1f6cc, 0x1f6cc },
++  { 0x1f6d0, 0x1f6d2 }, { 0x1f6d5, 0x1f6d5 }, { 0x1f6eb, 0x1f6ec }, { 0x1f6f4, 0x1f6fa },
++  { 0x1f7e0, 0x1f7eb }, { 0x1f90d, 0x1f971 }, { 0x1f973, 0x1f976 }, { 0x1f97a, 0x1f9a2 },
++  { 0x1f9a5, 0x1f9aa }, { 0x1f9ae, 0x1f9ca }, { 0x1f9cd, 0x1f9ff }, { 0x1fa70, 0x1fa73 },
++  { 0x1fa78, 0x1fa7a }, { 0x1fa80, 0x1fa82 }, { 0x1fa90, 0x1fa95 }
+ };
+ 
+ INTERNAL int vterm_unicode_width(uint32_t codepoint)
+ {
+-  if(bisearch(codepoint, fullwidth, sizeof(fullwidth) / sizeof(fullwidth[0]) - 1))
++  if(codepoint >= 0x20 && codepoint < 0x7f)
++    return 1;
++  if(codepoint < 0x10000 ? bisearch16(codepoint, fullwidth_bmp, sizeof(fullwidth_bmp) / sizeof(fullwidth_bmp[0]) - 1)
++                         : bisearch(codepoint, fullwidth_astral, sizeof(fullwidth_astral) / sizeof(fullwidth_astral[0]) - 1))
+     return 2;
+ 
+   return mk_wcwidth(codepoint);
+@@ -309,5 +374,7 @@
+ 
+ INTERNAL int vterm_unicode_is_combining(uint32_t codepoint)
+ {
+-  return bisearch(codepoint, combining, sizeof(combining) / sizeof(struct interval) - 1);
++  if(codepoint < 0x0300)
++    return 0;
++  return is_combining_ucs(codepoint);
+ }
+diff -ruN a/src/vterm.c b/src/vterm.c
+--- a/src/vterm.c	2026-12-26 23:18:29.743494082 +0100
++++ b/src/vterm.c	2026-12-26 23:11:37.882202616 +0100
+@@ -172,71 +172,60 @@
+   va_end(args);
+ }
+ 
+-INTERNAL void vterm_push_output_sprintf_ctrl(VTerm *vt, unsigned char ctrl, const char *fmt, ...)
++static void vterm_push_output_vsprintf_str(VTerm *vt, unsigned char ctrl, bool term, const char *fmt, va_list args)
+ {
+-  int n;
+-  if(ctrl >= 0x80 && !vt->mode.ctrl8bit)
+-    n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+-        ESC_S "%c", ctrl - 0x40);
+-  else
+-    n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+-        "%c", ctrl);
+-
+-  if(n < 0 || (size_t)n >= vt->tmpbuffer_len)
+-    return;
+-  size_t cur = (size_t)n;
++  size_t cur = 0;
+ 
+-  va_list args;
+-  va_start(args, fmt);
+-  n = vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+-      fmt, args);
+-  va_end(args);
++  if(ctrl) {
++    if(ctrl >= 0x80 && !vt->mode.ctrl8bit) {
++      if(vt->tmpbuffer_len < 3)
++        return;
++      vt->tmpbuffer[cur++] = 0x1b;
++      vt->tmpbuffer[cur++] = (char)(ctrl - 0x40);
++    }
++    else {
++      if(vt->tmpbuffer_len < 2)
++        return;
++      vt->tmpbuffer[cur++] = (char)ctrl;
++    }
++  }
+ 
++  int n = vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur, fmt, args);
+   if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+     return;
+   cur += (size_t)n;
+ 
++  if(term) {
++    if(vt->mode.ctrl8bit) {
++      if(cur + 1 > vt->tmpbuffer_len)
++        return;
++      vt->tmpbuffer[cur++] = (char)0x9c;
++    }
++    else {
++      if(cur + 2 > vt->tmpbuffer_len)
++        return;
++      vt->tmpbuffer[cur++] = 0x1b;
++      vt->tmpbuffer[cur++] = '\\';
++    }
++  }
++
+   vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
+ }
+ 
+-INTERNAL void vterm_push_output_sprintf_str(VTerm *vt, unsigned char ctrl, bool term, const char *fmt, ...)
++INTERNAL void vterm_push_output_sprintf_ctrl(VTerm *vt, unsigned char ctrl, const char *fmt, ...)
+ {
+-  size_t cur = 0;
+-  int n;
+-
+-  if(ctrl) {
+-    if(ctrl >= 0x80 && !vt->mode.ctrl8bit)
+-      n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+-          ESC_S "%c", ctrl - 0x40);
+-    else
+-      n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+-          "%c", ctrl);
+-
+-    if(n < 0 || (size_t)n >= vt->tmpbuffer_len)
+-      return;
+-    cur = (size_t)n;
+-  }
+-
+   va_list args;
+   va_start(args, fmt);
+-  n = vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+-      fmt, args);
++  vterm_push_output_vsprintf_str(vt, ctrl, false, fmt, args);
+   va_end(args);
++}
+ 
+-  if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+-    return;
+-  cur += (size_t)n;
+-
+-  if(term) {
+-    n = snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+-        vt->mode.ctrl8bit ? "\x9C" : ESC_S "\\"); // ST
+-
+-    if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+-      return;
+-    cur += (size_t)n;
+-  }
+-
+-  vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
++INTERNAL void vterm_push_output_sprintf_str(VTerm *vt, unsigned char ctrl, bool term, const char *fmt, ...)
++{
++  va_list args;
++  va_start(args, fmt);
++  vterm_push_output_vsprintf_str(vt, ctrl, term, fmt, args);
++  va_end(args);
+ }
+ 
+ size_t vterm_output_get_buffer_size(const VTerm *vt)
+diff -ruN a/src/vterm_internal.h b/src/vterm_internal.h
+--- a/src/vterm_internal.h	2026-12-26 23:18:29.743537802 +0100
++++ b/src/vterm_internal.h	2026-12-26 22:45:37.664836660 +0100
+@@ -123,6 +123,7 @@
+   } mode;
+ 
+   VTermEncodingInstance encoding[4], encoding_utf8;
++  VTermEncoding *encoding_ascii;
+   int gl_set, gr_set, gsingle_set;
+ 
+   struct VTermPen pen;

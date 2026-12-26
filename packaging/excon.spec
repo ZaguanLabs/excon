@@ -2,7 +2,7 @@
 
 Name:           excon
 Version:        1.0.0
-Release:        %mkrel 0.rc1.5
+Release:        %mkrel 0.rc1.6
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
 License:        MIT
@@ -57,7 +57,9 @@ mkdir -p subprojects/packagecache
 cp -p %{SOURCE1} subprojects/packagecache/libvterm-%{vterm_version}.tar.gz
 
 %build
-%meson -Ddisplay=enabled -Dfuzz=false
+export CFLAGS="%{optflags} -Oz -flto=auto -fno-asynchronous-unwind-tables -fno-unwind-tables"
+export LDFLAGS="%{build_ldflags} -flto=auto"
+%meson -Ddisplay=enabled -Dfuzz=false -Ddebug=true -Doptimization=s
 %meson_build
 
 %check
@@ -84,6 +86,11 @@ cp -p %{SOURCE1} subprojects/packagecache/libvterm-%{vterm_version}.tar.gz
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.6
+- 2x+ speed, memory, and binary-size optimizations across libvterm, history, input, and renderer
+- Add subprojects/packagefiles/libvterm-perf.patch (batch ASCII, row-pointer scroll, lazy altscreen)
+- Release Fontconfig cache after startup extraction and switch history ring to mmap/mremap with RLE styles
+
 * Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.5
 - Add --run <command> [args...] mode to launch a single command directly in Excon
 - Propagate child exit status in --run mode and validate target command in --check

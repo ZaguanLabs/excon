@@ -1,7 +1,6 @@
 #include "text.h"
 #include <errno.h>
 #include <linux/kd.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -55,10 +54,21 @@ bool mc_text_pattern(void)
     if (!mc_text_size(&rows, &cols))
         return false;
     for (int y = 0; y < rows; ++y) {
-        char line[640];
-        int n = snprintf(line, sizeof line, "\033[%d;1H\033[4%dm", y + 1, 1 + y * 6 / rows);
-        memset(line + n, ' ', cols);
-        if (!mc_text_write(line, (size_t)n + cols))
+        char line[640], *p = line;
+        int row = y + 1;
+        *p++ = '\033';
+        *p++ = '[';
+        if (row >= 100)
+            *p++ = (char)('0' + row / 100);
+        if (row >= 10)
+            *p++ = (char)('0' + (row / 10) % 10);
+        *p++ = (char)('0' + row % 10);
+        memcpy(p, ";1H\033[4", 6);
+        p += 6;
+        *p++ = (char)('1' + y * 6 / rows);
+        *p++ = 'm';
+        memset(p, ' ', (size_t)cols);
+        if (!mc_text_write(line, (size_t)(p - line) + (size_t)cols))
             return false;
     }
     static const char msg[] = "\033[H\033[0m Excon   Esc to return   Ctrl+Alt+Fn to switch ";

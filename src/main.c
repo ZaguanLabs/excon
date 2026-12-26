@@ -9,7 +9,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <limits.h>
 #include <locale.h>
 #include <pwd.h>
@@ -43,7 +42,7 @@ struct app {
     struct mc_session session;
     struct mc_pty pty;
     struct mc_term *term;
-    struct mc_frame frame, shown, cache[2];
+    struct mc_frame frame, cache[2];
     struct mc_font *font;
     struct mc_device card;
     struct mc_kms kms;
@@ -67,13 +66,21 @@ static int64_t clock_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static void prof_add(uint64_t *sum, uint64_t *max, int64_t dt)
+static int64_t prof_begin(const struct app *a)
 {
-    if (dt < 0)
-        dt = 0;
-    *sum += (uint64_t)dt;
-    if ((uint64_t)dt > *max)
-        *max = (uint64_t)dt;
+    return a->profile ? clock_ns() : 0;
+}
+
+static int64_t prof_end(const struct app *a, uint64_t *sum, uint64_t *max, int64_t t0)
+{
+    if (!a->profile)
+        return 0;
+    int64_t now = clock_ns();
+    uint64_t dt = now > t0 ? (uint64_t)(now - t0) : 0;
+    *sum += dt;
+    if (dt > *max)
+        *max = dt;
+    return now;
 }
 
 static int64_t clock_ms(void)
@@ -114,34 +121,35 @@ static bool console_write(void *ctx, const char *data, size_t length)
     return mc_text_write(data, length);
 }
 
-static bool frame_equal(const struct mc_frame *x, const struct mc_frame *y)
+static bool frame_matches_cache(const struct mc_frame *f, const struct mc_frame *c)
 {
-    if (!x->cells || !y->cells || x->rows != y->rows || x->cols != y->cols ||
-        x->cursor != y->cursor)
+    if (!f->cells || !c->cells || f->rows != c->rows || f->cols != c->cols ||
+        f->cursor != c->cursor ||
+        (f->cursor && (f->cursor_row != c->cursor_row || f->cursor_col != c->cursor_col)))
         return false;
-    if (x->cursor && (x->cursor_row != y->cursor_row || x->cursor_col != y->cursor_col))
+    size_t total = (size_t)f->rows * (size_t)f->cols;
+    size_t cur = (f->cursor && f->cursor_row >= 0 && f->cursor_col >= 0 &&
+                  f->cursor_row < f->rows && f->cursor_col < f->cols)
+                     ? (size_t)f->cursor_row * (size_t)f->cols + (size_t)f->cursor_col
+                     : total;
+    if (cur && memcmp(f->cells, c->cells, cur * sizeof *f->cells) != 0)
         return false;
-    return !memcmp(x->cells, y->cells, (size_t)x->rows * x->cols * sizeof *x->cells);
-}
-
-static bool save_frame(struct mc_frame *dst, const struct mc_frame *src)
-{
-    if (!mc_cache(dst, src))
-        return false;
-    memcpy(dst->cells, src->cells, (size_t)src->rows * src->cols * sizeof *src->cells);
-    dst->cursor = src->cursor;
-    dst->cursor_row = src->cursor_row;
-    dst->cursor_col = src->cursor_col;
-    return true;
+    if (cur == total)
+        return true;
+    struct mc_cell expected = f->cells[cur];
+    expected.reverse = !expected.reverse;
+    return memcmp(&expected, &c->cells[cur], sizeof expected) == 0 &&
+           (cur + 1 == total ||
+            memcmp(f->cells + cur + 1, c->cells + cur + 1, (total - cur - 1) * sizeof *f->cells) ==
+                0);
 }
 
 static bool show(struct app *a, int64_t now)
 {
-    int64_t t0 = a->profile ? clock_ns() : 0;
+    int64_t t0 = prof_begin(a);
     if (!mc_term_frame(a->term, &a->frame))
         return false;
-    if (a->profile)
-        prof_add(&a->prof.frame_ns, &a->prof.frame_max, clock_ns() - t0);
+    prof_end(a, &a->prof.frame_ns, &a->prof.frame_max, t0);
     struct mc_devices *d = &a->devices;
     int ptr_idx = -1;
     struct mc_cell ptr_saved = {0};
@@ -160,7 +168,7 @@ static bool show(struct app *a, int64_t now)
         if (ok && a->profile)
             a->prof.frames++;
     } else {
-        if (a->kms.shown && frame_equal(&a->frame, &a->shown)) {
+        if (a->kms.shown && frame_matches_cache(&a->frame, &a->cache[a->kms.next ^ 1])) {
             if (a->profile)
                 a->prof.skipped++;
             a->dirty = false;
@@ -172,26 +180,23 @@ static bool show(struct app *a, int64_t now)
         unsigned index = a->kms.next;
         struct mc_buffer *b = &a->kms.buffers[index];
         drmModeModeInfo *m = &a->kms.mode;
-        int64_t r0 = a->profile ? clock_ns() : 0;
+        int64_t r0 = prof_begin(a);
         ok = mc_pixels(a->font, &a->frame, &a->cache[index], b->pixels, m->hdisplay, m->vdisplay,
                        b->pitch, b->bytes);
-        if (ok && a->profile)
-            prof_add(&a->prof.render_ns, &a->prof.render_max, clock_ns() - r0);
+        if (ok)
+            prof_end(a, &a->prof.render_ns, &a->prof.render_max, r0);
         if (ok) {
-            int64_t p0 = a->profile ? clock_ns() : 0;
+            int64_t p0 = prof_begin(a);
             if (!mc_kms_present(&a->kms)) {
                 a->stage = "DRM present";
                 ok = false;
             } else if (a->profile) {
-                int64_t p1 = clock_ns();
-                prof_add(&a->prof.ioctl_ns, &a->prof.ioctl_max, p1 - p0);
+                int64_t p1 = prof_end(a, &a->prof.ioctl_ns, &a->prof.ioctl_max, p0);
                 a->prof.frames++;
                 if (a->kms.pending)
                     a->prof.flip_at_ns = p1;
             }
         }
-        if (ok)
-            ok = save_frame(&a->shown, &a->frame);
         if (ok)
             a->flip_end = now + 2000;
     }
@@ -231,7 +236,6 @@ static bool geometry(struct app *a)
     a->devices.y = rows / 2;
     a->devices.cell_w = a->text ? 9 : mc_font_width(a->font);
     a->devices.cell_h = a->text ? 18 : mc_font_height(a->font);
-    mc_frame_free(&a->shown);
     mc_frame_free(&a->cache[0]);
     mc_frame_free(&a->cache[1]);
     a->dirty = true;
@@ -293,7 +297,8 @@ static void release(struct app *a, bool active)
         unwatch(a, udev_monitor_get_fd(a->monitor));
         a->monitor = udev_monitor_unref(a->monitor);
     }
-    mc_frame_free(&a->shown);
+    mc_frame_free(&a->cache[0]);
+    mc_frame_free(&a->cache[1]);
     a->active = false;
 }
 
@@ -425,7 +430,7 @@ static bool read_pty(struct app *a)
      * before backpressure pauses EPOLLIN. */
     char bytes[1024];
     int64_t limit = clock_ms() + 3;
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i <= 256; i++) {
         if (a->pty.length > MC_QUEUE / 2) {
             if (!a->paused_read) {
                 a->paused_read = true;
@@ -434,6 +439,8 @@ static bool read_pty(struct app *a)
             }
             break;
         }
+        if (i == 256 || (i && clock_ms() >= limit))
+            break;
         ssize_t n = read(a->pty.fd, bytes, sizeof bytes);
         if (n == 0 || (n < 0 && errno == EIO)) {
             a->done = true;
@@ -446,16 +453,6 @@ static bool read_pty(struct app *a)
         a->dirty = true;
         if (!mc_term_sync(a->term))
             a->sync_end = 0;
-        if (a->pty.length > MC_QUEUE / 2) {
-            if (!a->paused_read) {
-                a->paused_read = true;
-                if (!sync_pty_watch(a))
-                    return false;
-            }
-            break;
-        }
-        if (clock_ms() >= limit)
-            break;
     }
     return true;
 }
@@ -544,10 +541,9 @@ static bool loop(struct app *a)
                     a->sync_end = now + 145;
                 int64_t at = mc_term_sync(a->term) ? a->sync_end : a->next_frame;
                 if (now >= at) {
-                    int64_t f0 = a->profile ? clock_ns() : 0;
+                    int64_t f0 = prof_begin(a);
                     bool fg = mc_foreground(&a->session, true);
-                    if (a->profile)
-                        prof_add(&a->prof.fg_ns, &a->prof.fg_max, clock_ns() - f0);
+                    prof_end(a, &a->prof.fg_ns, &a->prof.fg_max, f0);
                     if (!fg || !show(a, now)) {
                         if (mc_foreground(&a->session, true))
                             return false;
@@ -614,7 +610,7 @@ static bool loop(struct app *a)
                 return false;
             }
             if (a->profile && was_pending && !a->kms.pending && a->prof.flip_at_ns) {
-                prof_add(&a->prof.wait_ns, &a->prof.wait_max, clock_ns() - a->prof.flip_at_ns);
+                prof_end(a, &a->prof.wait_ns, &a->prof.wait_max, a->prof.flip_at_ns);
                 a->prof.flips++;
                 a->prof.flip_at_ns = 0;
             }
@@ -632,8 +628,8 @@ static bool prepare(struct app *a)
     a->stage = "event loop";
     sigset_t mask;
     sigemptyset(&mask);
-    int sigs[] = {SIGTERM, SIGHUP, SIGINT, SIGTSTP, SIGWINCH, SIGCHLD, SIGQUIT};
-    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++)
+    static const uint8_t sigs[] = {SIGTERM, SIGHUP, SIGINT, SIGTSTP, SIGWINCH, SIGCHLD, SIGQUIT};
+    for (size_t i = 0; i < sizeof sigs; i++)
         sigaddset(&mask, sigs[i]);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) || signal(SIGCHLD, SIG_DFL) == SIG_ERR)
         return false;
@@ -678,7 +674,6 @@ static bool finish(struct app *a)
     mc_input_free(a->devices.input);
     mc_term_free(a->term);
     mc_frame_free(&a->frame);
-    mc_frame_free(&a->shown);
     for (int i = 0; i < 2; i++)
         mc_frame_free(&a->cache[i]);
     mc_font_free(a->font);
@@ -692,60 +687,27 @@ static bool finish(struct app *a)
             all = 1;
         fprintf(stderr,
                 "Excon profile (%ux%u @ %u Hz, grid=%dx%d, frames=%llu, skipped=%llu, "
-                "flips=%llu)\n"
-                "  mc_foreground : avg=%6.1f us  max=%6.1f us\n"
-                "  mc_term_frame : avg=%6.1f us  max=%6.1f us\n"
-                "  mc_pixels     : avg=%6.1f us  max=%6.1f us\n"
-                "  drmPageFlip   : avg=%6.1f us  max=%6.1f us\n"
-                "  vblank wait   : avg=%6.1f us  max=%6.1f us\n",
+                "flips=%llu)\n",
                 a->prof.w, a->prof.h, a->prof.hz, a->cols, a->rows,
                 (unsigned long long)a->prof.frames, (unsigned long long)a->prof.skipped,
-                (unsigned long long)a->prof.flips, (double)a->prof.fg_ns / (double)all / 1000.0,
-                (double)a->prof.fg_max / 1000.0, (double)a->prof.frame_ns / (double)all / 1000.0,
-                (double)a->prof.frame_max / 1000.0, (double)a->prof.render_ns / (double)f / 1000.0,
-                (double)a->prof.render_max / 1000.0, (double)a->prof.ioctl_ns / (double)f / 1000.0,
-                (double)a->prof.ioctl_max / 1000.0, (double)a->prof.wait_ns / (double)fl / 1000.0,
-                (double)a->prof.wait_max / 1000.0);
+                (unsigned long long)a->prof.flips);
+        const struct {
+            const char *name;
+            uint64_t sum, div, max;
+        } rows[] = {
+            {"mc_foreground", a->prof.fg_ns, all, a->prof.fg_max},
+            {"mc_term_frame", a->prof.frame_ns, all, a->prof.frame_max},
+            {"mc_pixels    ", a->prof.render_ns, f, a->prof.render_max},
+            {"drmPageFlip  ", a->prof.ioctl_ns, f, a->prof.ioctl_max},
+            {"vblank wait  ", a->prof.wait_ns, fl, a->prof.wait_max},
+        };
+        for (size_t i = 0; i < sizeof rows / sizeof *rows; i++)
+            fprintf(stderr, "  %s : avg=%6.1f us  max=%6.1f us\n", rows[i].name,
+                    (double)rows[i].sum / (double)rows[i].div / 1000.0,
+                    (double)rows[i].max / 1000.0);
     }
     free(a->session.id);
     return !a->failed;
-}
-
-static bool sysfs_equals(const char *path, const char *expected)
-{
-    FILE *f = fopen(path, "re");
-    char buf[32];
-    if (!f)
-        return false;
-    size_t len = strlen(expected);
-    bool match = fgets(buf, sizeof buf, f) &&
-                 (!strcmp(buf, expected) || (!strncmp(buf, expected, len) && buf[len] == '\n'));
-    fclose(f);
-    return match;
-}
-
-static int outputs(void)
-{
-    glob_t files = {0};
-    int count = 0;
-    int result = glob("/sys/class/drm/card[0-9]*-*/enabled", 0, NULL, &files);
-    if (result && result != GLOB_NOMATCH)
-        count = -1;
-    for (size_t i = 0; i < files.gl_pathc; i++) {
-        if (!sysfs_equals(files.gl_pathv[i], "enabled"))
-            continue;
-        char status[PATH_MAX];
-        size_t len = strlen(files.gl_pathv[i]);
-        if (len > 7 && len < sizeof status) {
-            memcpy(status, files.gl_pathv[i], len - 7);
-            memcpy(status + len - 7, "status", 7);
-            if (!sysfs_equals(status, "connected"))
-                continue;
-        }
-        count++;
-    }
-    globfree(&files);
-    return count;
 }
 
 static bool executable_file(const char *path)
@@ -766,11 +728,7 @@ static bool resolve_command(const char *cmd, char out[PATH_MAX])
             strcpy(out, cmd);
             return true;
         }
-        char resolved[PATH_MAX];
-        if (!realpath(cmd, resolved) || !executable_file(resolved))
-            return false;
-        strcpy(out, resolved);
-        return true;
+        return realpath(cmd, out) && executable_file(out);
     }
     const char *path = getenv("PATH");
     if (!path || !*path)
@@ -783,18 +741,14 @@ static bool resolve_command(const char *cmd, char out[PATH_MAX])
         if (dir_len > 0 && p[0] == '/') {
             while (dir_len > 1 && p[dir_len - 1] == '/')
                 dir_len--;
-            size_t need = dir_len + (dir_len == 1 ? 0 : 1) + cmd_len + 1;
-            if (need <= PATH_MAX) {
-                char cand[PATH_MAX];
-                memcpy(cand, p, dir_len);
-                size_t off = dir_len;
+            size_t off = dir_len + (dir_len > 1);
+            if (off + cmd_len < PATH_MAX) {
+                memcpy(out, p, dir_len);
                 if (dir_len > 1)
-                    cand[off++] = '/';
-                memcpy(cand + off, cmd, cmd_len + 1);
-                if (executable_file(cand)) {
-                    strcpy(out, cand);
+                    out[dir_len] = '/';
+                memcpy(out + off, cmd, cmd_len + 1);
+                if (executable_file(out))
                     return true;
-                }
             }
         }
         if (!sep)
@@ -816,7 +770,7 @@ static bool check(struct app *a, bool defaults, bool verbose)
     a->stage = "configuration";
     if (!mc_config_read(&a->config, defaults))
         return false;
-    int active = outputs();
+    int active = mc_drm_outputs();
     a->text = a->config.backend == MC_TEXT || (a->config.backend == MC_AUTO && active != 1);
     a->pixels = a->config.pixels;
     bool terminfo = mc_terminfo_ok("excon");

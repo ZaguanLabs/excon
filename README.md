@@ -41,7 +41,7 @@ Because `agetty` and `login` stay untouched and `excon` never runs as root, a ba
   - Synchronized updates (mode `2026`), bracketed paste (mode `2004`), SGR mouse reporting (`1000`/`1006`), focus events (`1004`), and read-only OSC 10/11 palette queries.
   - Seamless held-modifier VT switching (`Ctrl+Alt+F1..F12` without releasing `Ctrl+Alt` between switches) via live `EVIOCGKEY` probing with zero stuck-modifier risk.
 - **Bounded scrollback & safe clipboard:**
-  - Compact styled primary scrollback ring capped at `10,000` rows or `16 MiB` (~`1.4 MiB` for 10,000 styled UTF-8 rows), incremental UTF-8 search (`/`), keyboard and mouse selection, multiline paste confirmation, Trojan Source/bidi/control-byte stripping, and session-local clipboard scrubbed on exit.
+  - Compact styled primary scrollback ring capped at `10,000` rows or `16 MiB` (`~0.68 MiB` for 10,000 styled UTF-8 rows), incremental UTF-8 search (`/`), keyboard and mouse selection, multiline paste confirmation, Trojan Source/bidi/control-byte stripping, and session-local clipboard scrubbed on exit.
 - **Defense-in-depth security posture:**
   - Explicitly refuses PID 1, UID/GID 0, saved-set-UID 0, `AT_SECURE`, and unexpected capabilities; clears ambient capabilities and drops `CAP_WAKE_ALARM`.
   - Sets `PR_SET_DUMPABLE=0` at entry and `PR_SET_NO_NEW_PRIVS=1` in the parent parser/renderer immediately after spawning the child PTY (`close_range(3, UINT_MAX, 0)`, `PR_SET_PDEATHSIG=SIGHUP`).
@@ -124,7 +124,7 @@ infocmp excon
 - **Core libraries:** `ncursesw`, `xkbcommon >= 1.0`, `x11-data-xkbdata`, `libutf8proc`, `fontconfig`, `freetype2`, `harfbuzz`, `zlib`
 - **Local VT / DRM display libraries** (optional for `-Ddisplay=disabled` headless builds): `libdrm >= 2.4.110`, `libseat`, `libsystemd`, `libudev`, `libinput`, `libcap`
 
-Meson builds a private static [libvterm 0.3.3](https://www.leonerd.org.uk/code/libvterm/) (SHA-256 pinned in [subprojects/libvterm.wrap](subprojects/libvterm.wrap)) with two local patches in [subprojects/packagefiles/](subprojects/packagefiles/).
+Meson builds a private static [libvterm 0.3.3](https://www.leonerd.org.uk/code/libvterm/) (SHA-256 pinned in [subprojects/libvterm.wrap](subprojects/libvterm.wrap)) with three local patches in [subprojects/packagefiles/](subprojects/packagefiles/).
 
 ### Build & test
 

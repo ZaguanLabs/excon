@@ -137,50 +137,38 @@ bool mc_pty_resize(struct mc_pty *p, int rows, int cols)
     return ioctl(p->fd, TIOCSWINSZ, &ws) == 0;
 }
 
+static void poll_child(struct mc_pty *p, int *st, bool *have)
+{
+    pid_t r = waitpid(p->pid, st, WNOHANG);
+    if (r == p->pid) {
+        *have = true;
+        p->pid = 0;
+    } else if (r < 0 && errno == ECHILD) {
+        p->pid = 0;
+    }
+}
+
 bool mc_pty_close_status(struct mc_pty *p, int *status)
 {
     bool have_status = false;
     int st = 0;
-    if (p->pid > 0) {
-        pid_t r = waitpid(p->pid, &st, WNOHANG);
-        if (r == p->pid) {
-            have_status = true;
-            p->pid = 0;
-        } else if (r < 0 && errno == ECHILD) {
-            p->pid = 0;
-        }
-    }
+    if (p->pid > 0)
+        poll_child(p, &st, &have_status);
     if (p->fd >= 0)
         close(p->fd);
-    if (p->pid > 0) {
-        /* Give a child that just closed the slave PTY a brief grace window to
-         * finish exiting before SIGHUP so its real exit code is preserved. */
-        for (int i = 0; i < 10 && p->pid > 0; i++) {
-            nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
-            pid_t r = waitpid(p->pid, &st, WNOHANG);
-            if (r == p->pid) {
-                have_status = true;
-                p->pid = 0;
-            } else if (r < 0 && errno == ECHILD) {
-                p->pid = 0;
-            }
-        }
+    /* Give a child that just closed the slave PTY a brief grace window to
+     * finish exiting before SIGHUP so its real exit code is preserved. */
+    for (int i = 0; i < 10 && p->pid > 0; i++) {
+        nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
+        poll_child(p, &st, &have_status);
     }
     if (p->pid > 0) {
         kill(-p->pid, SIGHUP);
         kill(p->pid, SIGHUP);
-        for (int i = 0; i < 50; i++) {
-            pid_t r = waitpid(p->pid, &st, WNOHANG);
-            if (r == p->pid) {
-                have_status = true;
-                p->pid = 0;
-                break;
-            }
-            if (r < 0 && errno == ECHILD) {
-                p->pid = 0;
-                break;
-            }
-            nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+        for (int i = 0; i < 50 && p->pid > 0; i++) {
+            poll_child(p, &st, &have_status);
+            if (p->pid > 0)
+                nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
         }
         if (p->pid > 0) {
             kill(-p->pid, SIGKILL);

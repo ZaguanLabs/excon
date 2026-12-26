@@ -30,12 +30,13 @@ struct mc_term {
     char copy_key, paste_key;
     uint64_t search_origin;
     struct mc_point anchor, tip;
-    size_t clip_len;
-    char clip[MC_CLIPBOARD + 1];
+    char *clip;
+    size_t clip_len, clip_cap;
     char query[MC_MAX_QUERY + 1];
     unsigned osc_bytes;
     bool osc_query;
     uint64_t dirty_rows[4];
+    uint16_t frame_row_len[MAX_ROWS];
     bool dirty_all, last_overlay, last_selecting;
     uint64_t last_base;
     struct mc_cell *last_frame_cells;

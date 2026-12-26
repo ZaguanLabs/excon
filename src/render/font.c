@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "render.h"
 #include "display/pattern.h"
 #include <errno.h>
@@ -7,36 +7,63 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_SYNTHESIS_H
+#include FT_TRUETYPE_TABLES_H
 #include <hb-ft.h>
 #include <hb-ot.h>
 #include <hb.h>
 #include <limits.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utf8proc.h>
 #include <zlib.h>
 
 enum {
-    GLYPHS = 4096,
+    GLYPHS = 1024,
+    GLYPH_SLAB_INIT = 8192,
+    GLYPH_SLAB_MAX = 262144,
     FACES = 28,
     PSF_MAX_FILE = 262144,
     PSF_MAX_RAW = 524288,
     PSF_MAX_GLYPHS = 4096,
     PSF_MAP_CAP = 16384,
-    PSF_MAP_LIMIT = 8192
+    PSF_MAP_LIMIT = 8192,
 };
 
 struct glyph {
-    int face_id;
     uint32_t gid;
-    unsigned synth;
-    bool valid;
-    int w, h, left, top;
-    unsigned char *alpha;
+    uint32_t alpha_off; /* UINT32_MAX when bitmap is empty */
+    uint8_t face_id, synth, w, h;
+    int16_t left, top;
+};
+
+struct face_info {
+    FT_Face ft;
+    hb_font_t *hb;
+    uint64_t gsub_latin1[4]; /* codepoints 0..255 whose gid participates in active GSUB */
+    uint32_t ascii_gid[96];  /* cached FT_Get_Char_Index for 0x20..0x7f */
+    uint8_t hb_state;        /* 0=unchecked, 1=no active GSUB, 2=active GSUB */
+    uint8_t gsub_above255;   /* 1 if any glyph outside 0..255 participates in GSUB */
+};
+
+struct style_spec {
+    char *path;
+    int index;
+    uint8_t synth;
+    int8_t face_id; /* -1=unopened, -2=failed, >=0=index in faces[] */
+};
+
+struct fb_font {
+    uint32_t path_off; /* offset in fb_strings */
+    int index;
+    int8_t face_id; /* -1=unopened, -2=failed, >=0=index in faces[] */
+    uint8_t has_astral;
+    uint64_t bmp_pages[4]; /* 256-bit mask of 256-codepoint BMP pages */
 };
 
 struct psf_entry {
@@ -55,20 +82,24 @@ struct psf {
 
 struct mc_font {
     FT_Library lib;
-    FcConfig *config;
-    FcFontSet *set;
-    FT_Face faces[FACES];
-    hb_font_t *face_hb[FACES];
-    int face_idx[FACES];
-    int style_face[4];
-    unsigned style_synth[4];
+    struct face_info faces[FACES];
+    struct style_spec styles[4];
+    struct fb_font *fallbacks;
+    char *fb_strings;
+    int fb_count;
     hb_buffer_t *hb_buf;
     int loaded, pixels, ft_pixels, w, h, baseline, scale;
-    bool has_psf, has_gsub;
+    bool has_psf, ft_tried, any_gsub, any_gsub_latin;
     struct psf psf;
-    struct glyph cache[GLYPHS];
+    struct glyph *cache;
+    int16_t ascii_slot[4][96]; /* direct glyph cache slot for ASCII 0x20..0x7f per style */
+    uint8_t *glyph_slab;
+    size_t slab_used, slab_cap;
     uint32_t *band;
     size_t band_cap;
+    uint32_t *bg_line;
+    size_t bg_line_stride;
+    uint32_t bg_line_width;
 };
 
 static uint32_t rd32le(const uint8_t *p)
@@ -131,15 +162,37 @@ static int psf_lookup(const struct psf *p, uint32_t cp)
     return -1;
 }
 
+static int psf_utf8_decode(const uint8_t *p, size_t len, uint32_t *out)
+{
+    uint8_t b0 = p[0];
+    if (b0 < 0x80) {
+        *out = b0;
+        return 1;
+    }
+    int n = (b0 & 0xe0) == 0xc0 ? 2 : (b0 & 0xf0) == 0xe0 ? 3 : (b0 & 0xf8) == 0xf0 ? 4 : 0;
+    if (!n || (size_t)n > len)
+        return -1;
+    uint32_t cp = b0 & (0x7fu >> n);
+    for (int i = 1; i < n; i++) {
+        if ((p[i] & 0xc0) != 0x80)
+            return -1;
+        cp = (cp << 6) | (p[i] & 0x3fu);
+    }
+    static const uint32_t min_cp[5] = {0, 0, 0x80, 0x800, 0x10000};
+    if (cp < min_cp[n] || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+        return -1;
+    *out = cp;
+    return n;
+}
+
 static bool psf_parse(struct psf *p, const uint8_t *data, size_t len)
 {
     *p = (struct psf){0};
     for (int i = 0; i < 256; i++)
         p->ascii[i] = -1;
-    p->map = calloc(PSF_MAP_CAP, sizeof *p->map);
-    if (!p->map)
-        return false;
 
+    bool is_psf2 = false, has_map = false;
+    uint32_t hdr = 0;
     if (len >= 4 && data[0] == 0x36 && data[1] == 0x04) {
         uint8_t mode = data[2], charsize = data[3];
         uint32_t glyphs = (mode & 0x01) ? 512u : 256u;
@@ -150,47 +203,19 @@ static bool psf_parse(struct psf *p, const uint8_t *data, size_t len)
         p->h = charsize;
         p->row_bytes = 1;
         p->charsize = charsize;
-        size_t bytes = (size_t)glyphs * charsize;
-        p->bitmaps = malloc(bytes);
-        if (!p->bitmaps)
-            goto fail;
-        memcpy(p->bitmaps, data + 4, bytes);
-        if (mode & 0x06) {
-            size_t pos = 4 + bytes;
-            uint32_t g = 0;
-            bool in_seq = false;
-            while (pos + 2 <= len && g < glyphs) {
-                uint16_t cp = rd16le(data + pos);
-                pos += 2;
-                if (cp == 0xffff) {
-                    g++;
-                    in_seq = false;
-                } else if (cp == 0xfffe) {
-                    in_seq = true;
-                } else if (!in_seq) {
-                    psf_map_insert(p, cp, g);
-                }
-            }
-        } else {
-            for (uint32_t g = 0; g < glyphs; g++)
-                psf_map_insert(p, g, g);
-        }
-        return true;
-    }
-
-    if (len >= 32 && rd32le(data) == 0x864ab572u) {
+        hdr = 4;
+        has_map = (mode & 0x06) != 0;
+    } else if (len >= 32 && rd32le(data) == 0x864ab572u) {
         uint32_t ver = rd32le(data + 4);
-        uint32_t hdr = rd32le(data + 8);
+        hdr = rd32le(data + 8);
         uint32_t flags = rd32le(data + 12);
         uint32_t glyphs = rd32le(data + 16);
         uint32_t charsize = rd32le(data + 20);
         uint32_t h = rd32le(data + 24);
         uint32_t w = rd32le(data + 28);
-        if (ver != 0 || hdr < 32 || hdr > len || !glyphs || glyphs > PSF_MAX_GLYPHS || w < 4 ||
-            w > 32 || h < 6 || h > 64)
-            goto fail;
         uint32_t row_bytes = (w + 7u) / 8u;
-        if (charsize < row_bytes * h || charsize > 4096 ||
+        if (ver != 0 || hdr < 32 || hdr > len || !glyphs || glyphs > PSF_MAX_GLYPHS || w < 4 ||
+            w > 32 || h < 6 || h > 64 || charsize < row_bytes * h || charsize > 4096 ||
             (uint64_t)hdr + (uint64_t)glyphs * charsize > len)
             goto fail;
         p->glyphs = glyphs;
@@ -198,41 +223,64 @@ static bool psf_parse(struct psf *p, const uint8_t *data, size_t len)
         p->h = h;
         p->row_bytes = row_bytes;
         p->charsize = charsize;
-        size_t bytes = (size_t)glyphs * charsize;
-        p->bitmaps = malloc(bytes);
-        if (!p->bitmaps)
-            goto fail;
-        memcpy(p->bitmaps, data + hdr, bytes);
-        if (flags & 0x01) {
-            size_t pos = hdr + bytes;
-            uint32_t g = 0;
-            bool in_seq = false;
-            while (pos < len && g < glyphs) {
-                uint8_t b = data[pos];
-                if (b == 0xff) {
-                    pos++;
-                    g++;
-                    in_seq = false;
-                } else if (b == 0xfe) {
-                    pos++;
-                    in_seq = true;
-                } else {
-                    utf8proc_int32_t cp = 0;
-                    utf8proc_ssize_t n =
-                        utf8proc_iterate(data + pos, (utf8proc_ssize_t)(len - pos), &cp);
-                    if (n <= 0 || cp < 0)
-                        goto fail;
-                    if (!in_seq)
-                        psf_map_insert(p, (uint32_t)cp, g);
-                    pos += (size_t)n;
-                }
-            }
-        } else {
-            for (uint32_t g = 0; g < glyphs; g++)
-                psf_map_insert(p, g, g);
-        }
+        is_psf2 = true;
+        has_map = (flags & 0x01) != 0;
+    } else {
+        goto fail;
+    }
+
+    size_t bytes = (size_t)p->glyphs * p->charsize;
+    p->bitmaps = malloc(bytes);
+    if (!p->bitmaps)
+        goto fail;
+    memcpy(p->bitmaps, data + hdr, bytes);
+    if (!has_map) {
+        for (uint32_t g = 0; g < p->glyphs; g++)
+            psf_map_insert(p, g, g);
         return true;
     }
+    p->map = calloc(PSF_MAP_CAP, sizeof *p->map);
+    if (!p->map)
+        goto fail;
+    size_t pos = hdr + bytes;
+    uint32_t g = 0;
+    bool in_seq = false;
+    while (pos < len && g < p->glyphs) {
+        if (!is_psf2) {
+            if (pos + 2 > len)
+                break;
+            uint16_t cp = rd16le(data + pos);
+            pos += 2;
+            if (cp == 0xffff) {
+                g++;
+                in_seq = false;
+            } else if (cp == 0xfffe) {
+                in_seq = true;
+            } else if (!in_seq) {
+                psf_map_insert(p, cp, g);
+            }
+        } else {
+            uint8_t b = data[pos];
+            if (b == 0xff || b == 0xfe) {
+                pos++;
+                if (b == 0xff) {
+                    g++;
+                    in_seq = false;
+                } else {
+                    in_seq = true;
+                }
+            } else {
+                uint32_t cp = 0;
+                int n = psf_utf8_decode(data + pos, len - pos, &cp);
+                if (n <= 0)
+                    goto fail;
+                if (!in_seq)
+                    psf_map_insert(p, cp, g);
+                pos += (size_t)n;
+            }
+        }
+    }
+    return true;
 
 fail:
     psf_free(p);
@@ -317,16 +365,17 @@ static bool load_psf_file(struct psf *p, const char *path)
         free(raw);
         return false;
     }
-    bool ok;
+    uint8_t *unpacked = NULL;
+    const uint8_t *src = raw;
+    size_t src_len = raw_len;
+    bool ok = true;
     if (raw_len >= 2 && raw[0] == 0x1f && raw[1] == 0x8b) {
-        uint8_t *unpacked = NULL;
-        size_t unpacked_len = 0;
-        ok = inflate_bounded(raw, raw_len, &unpacked, &unpacked_len) &&
-             psf_parse(p, unpacked, unpacked_len);
-        free(unpacked);
-    } else {
-        ok = psf_parse(p, raw, raw_len);
+        ok = inflate_bounded(raw, raw_len, &unpacked, &src_len);
+        src = unpacked;
     }
+    if (ok)
+        ok = psf_parse(p, src, src_len);
+    free(unpacked);
     free(raw);
     return ok;
 }
@@ -356,54 +405,53 @@ static bool resolve_psf(const char *spec, char out[PATH_MAX], bool *explicit_psf
         return false;
     static const char *const dirs[] = {"/usr/lib/kbd/consolefonts", "/usr/share/kbd/consolefonts"};
     static const char *const exts[] = {".psfu.gz", ".psfu", ".psf.gz", ".psf"};
+    bool have_ext = *explicit_psf;
     for (size_t d = 0; d < sizeof dirs / sizeof *dirs; d++) {
-        if (has_psf_ext(spec)) {
-            int n = snprintf(out, PATH_MAX, "%s/%s", dirs[d], spec);
-            if (n > 0 && (size_t)n < PATH_MAX && access(out, R_OK) == 0)
-                return true;
-            continue;
-        }
-        for (size_t e = 0; e < sizeof exts / sizeof *exts; e++) {
-            int n = snprintf(out, PATH_MAX, "%s/%s%s", dirs[d], spec, exts[e]);
+        size_t n_ext = have_ext ? 1 : sizeof exts / sizeof *exts;
+        for (size_t e = 0; e < n_ext; e++) {
+            int n = snprintf(out, PATH_MAX, "%s/%s%s", dirs[d], spec, have_ext ? "" : exts[e]);
             if (n > 0 && (size_t)n < PATH_MAX && access(out, R_OK) == 0)
                 return true;
         }
     }
     return false;
+}
+
+static void reset_glyph_cache(struct mc_font *f)
+{
+    if (f->cache)
+        memset(f->cache, 0, GLYPHS * sizeof *f->cache);
+    memset(f->ascii_slot, -1, sizeof f->ascii_slot);
+    f->slab_used = 0;
 }
 
 void mc_font_free(struct mc_font *f)
 {
     if (!f)
         return;
-    for (int i = 0; i < GLYPHS; i++)
-        free(f->cache[i].alpha);
+    free(f->cache);
+    free(f->glyph_slab);
     if (f->hb_buf)
         hb_buffer_destroy(f->hb_buf);
     for (int i = 0; i < f->loaded; i++) {
-        if (f->face_hb[i])
-            hb_font_destroy(f->face_hb[i]);
-        FT_Done_Face(f->faces[i]);
+        if (f->faces[i].hb)
+            hb_font_destroy(f->faces[i].hb);
+        if (f->faces[i].ft)
+            FT_Done_Face(f->faces[i].ft);
     }
-    if (f->set)
-        FcFontSetDestroy(f->set);
-    if (f->config)
-        FcConfigDestroy(f->config);
+    for (int s = 0; s < 4; s++)
+        free(f->styles[s].path);
+    free(f->fallbacks);
+    free(f->fb_strings);
     if (f->lib)
         FT_Done_FreeType(f->lib);
     psf_free(&f->psf);
     if (f->band)
         explicit_bzero(f->band, f->band_cap * sizeof *f->band);
     free(f->band);
+    free(f->bg_line);
     free(f);
-}
-
-static bool already_loaded(const struct mc_font *f, int pattern_index)
-{
-    for (int i = 0; i < f->loaded; i++)
-        if (f->face_idx[i] == pattern_index)
-            return true;
-    return false;
+    malloc_trim(0);
 }
 
 static FT_Face open_ft_file(struct mc_font *f, const char *file, int idx)
@@ -418,152 +466,322 @@ static FT_Face open_ft_file(struct mc_font *f, const char *file, int idx)
     return face;
 }
 
-static FT_Face open_pattern(struct mc_font *f, int pattern_index)
+static int register_face(struct mc_font *f, FT_Face face)
 {
-    FcPattern *font = f->set->fonts[pattern_index];
-    FcChar8 *file;
-    int idx = 0;
-    if (FcPatternGetString(font, FC_FILE, 0, &file) != FcResultMatch)
-        return NULL;
-    FcPatternGetInteger(font, FC_INDEX, 0, &idx);
-    return open_ft_file(f, (const char *)file, idx);
+    if (f->loaded >= FACES) {
+        FT_Done_Face(face);
+        return -1;
+    }
+    int fid = f->loaded++;
+    struct face_info *fi = &f->faces[fid];
+    *fi = (struct face_info){.ft = face};
+    for (unsigned c = 0; c < 96; c++)
+        fi->ascii_gid[c] = FT_Get_Char_Index(face, c + 0x20u);
+    return fid;
 }
 
-static bool load_primary(struct mc_font *f)
+/* Lazily inspect GSUB active lookups (calt/liga/clig/rlig/ccmp/locl) so
+ * HarfBuzz stays completely untouched until a shapeable multi-cell run hits
+ * a face with an OpenType GSUB table, and plain runs without GSUB input
+ * glyphs bypass hb_shape() with mathematically identical output. */
+static void ensure_harfbuzz(struct mc_font *f, int fid)
 {
-    for (int i = 0; i < f->set->nfont; i++) {
-        FT_Face face = open_pattern(f, i);
-        if (!face)
-            continue;
-        f->faces[0] = face;
-        f->face_idx[0] = i;
-        f->loaded = 1;
-        return true;
-    }
-    return false;
-}
-
-static void load_style_faces(struct mc_font *f)
-{
-    for (int s = 0; s < 4; s++) {
-        f->style_face[s] = 0;
-        f->style_synth[s] = (unsigned)s;
-    }
-    FcPattern *base = f->set->fonts[f->face_idx[0]];
-    FcChar8 *base_family = NULL, *base_file = NULL;
-    int base_idx = 0;
-    if (FcPatternGetString(base, FC_FAMILY, 0, &base_family) != FcResultMatch ||
-        FcPatternGetString(base, FC_FILE, 0, &base_file) != FcResultMatch)
+    if (fid < 0 || fid >= f->loaded)
         return;
-    FcPatternGetInteger(base, FC_INDEX, 0, &base_idx);
+    struct face_info *fi = &f->faces[fid];
+    if (fi->hb_state != 0)
+        return;
+    FT_ULong gsub_len = 0;
+    if (FT_Load_Sfnt_Table(fi->ft, FT_MAKE_TAG('G', 'S', 'U', 'B'), 0, NULL, &gsub_len) != 0 ||
+        gsub_len == 0) {
+        fi->hb_state = 1;
+        return;
+    }
+    hb_font_t *hf = hb_ft_font_create_referenced(fi->ft);
+    if (!hf) {
+        fi->hb_state = 1;
+        return;
+    }
+    hb_face_t *hbface = hb_font_get_face(hf);
+    if (!hb_ot_layout_has_substitution(hbface)) {
+        hb_font_destroy(hf);
+        fi->hb_state = 1;
+        return;
+    }
+    static const hb_tag_t feats[] = {
+        HB_TAG('c', 'a', 'l', 't'), HB_TAG('l', 'i', 'g', 'a'), HB_TAG('c', 'l', 'i', 'g'),
+        HB_TAG('r', 'l', 'i', 'g'), 0,
+    };
+    hb_set_t *lookups = hb_set_create();
+    hb_set_t *inputs = hb_set_create();
+    if (!lookups || !inputs) {
+        hb_set_destroy(lookups);
+        hb_set_destroy(inputs);
+        hb_font_destroy(hf);
+        fi->hb_state = 1;
+        return;
+    }
+    hb_ot_layout_collect_lookups(hbface, HB_OT_TAG_GSUB, NULL, NULL, feats, lookups);
+    hb_codepoint_t li = HB_SET_VALUE_INVALID;
+    while (hb_set_next(lookups, &li))
+        hb_ot_layout_lookup_collect_glyphs(hbface, HB_OT_TAG_GSUB, li, NULL, inputs, NULL, NULL);
 
-    for (int s = 1; s < 4 && f->loaded < FACES; s++) {
-        FcPattern *pat = FcPatternCreate();
+    unsigned latin_hits = 0;
+    for (unsigned cp = 0x20; cp < 256; cp++) {
+        FT_UInt g = cp < 0x80 ? fi->ascii_gid[cp - 0x20] : FT_Get_Char_Index(fi->ft, cp);
+        if (g && hb_set_has(inputs, g)) {
+            fi->gsub_latin1[cp >> 6] |= 1ULL << (cp & 63);
+            latin_hits++;
+        }
+    }
+    fi->gsub_above255 = hb_set_get_population(inputs) > latin_hits ? 1 : 0;
+    hb_set_destroy(inputs);
+    hb_set_destroy(lookups);
+
+    hb_ft_font_set_load_flags(hf, FT_LOAD_NO_BITMAP);
+    fi->hb = hf;
+    fi->hb_state = 2;
+    if (latin_hits)
+        f->any_gsub_latin = true;
+    if (latin_hits || fi->gsub_above255)
+        f->any_gsub = true;
+}
+
+static FcPattern *fc_make_pat(FcConfig *cfg, const FcChar8 *family, int style)
+{
+    FcPattern *pat = FcPatternCreate();
+    if (!pat)
+        return NULL;
+    FcPatternAddString(pat, FC_FAMILY, family);
+    FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
+    if (style >= 0) {
+        FcPatternAddInteger(pat, FC_WEIGHT, (style & 1) ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+        FcPatternAddInteger(pat, FC_SLANT, (style & 2) ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+    }
+    FcConfigSubstitute(cfg, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    return pat;
+}
+
+static const char *fc_str(FcPattern *pat, const char *obj)
+{
+    FcChar8 *s = NULL;
+    return FcPatternGetString(pat, obj, 0, &s) == FcResultMatch ? (const char *)s : NULL;
+}
+
+static int fc_int(FcPattern *pat, const char *obj, int def)
+{
+    int v = def;
+    FcPatternGetInteger(pat, obj, 0, &v);
+    return v;
+}
+
+static void record_style_specs(struct mc_font *f, FcConfig *cfg, FcPattern *base)
+{
+    for (int s = 1; s < 4; s++) {
+        f->styles[s].face_id = -2;
+        f->styles[s].synth = (uint8_t)s;
+    }
+    const char *base_family = fc_str(base, FC_FAMILY);
+    const char *base_file = fc_str(base, FC_FILE);
+    if (!base_family || !base_file)
+        return;
+    int base_idx = fc_int(base, FC_INDEX, 0);
+
+    for (int s = 1; s < 4; s++) {
+        FcPattern *pat = fc_make_pat(cfg, (const FcChar8 *)base_family, s);
         if (!pat)
             continue;
-        FcPatternAddString(pat, FC_FAMILY, base_family);
-        FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
-        FcPatternAddInteger(pat, FC_WEIGHT, (s & 1) ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
-        FcPatternAddInteger(pat, FC_SLANT, (s & 2) ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
-        FcConfigSubstitute(f->config, pat, FcMatchPattern);
-        FcDefaultSubstitute(pat);
         FcResult res;
-        FcPattern *match = FcFontMatch(f->config, pat, &res);
+        FcPattern *match = FcFontMatch(cfg, pat, &res);
         FcPatternDestroy(pat);
         if (!match)
             continue;
-        FcChar8 *mfam = NULL, *mfile = NULL;
-        int midx = 0, mweight = FC_WEIGHT_REGULAR, mslant = FC_SLANT_ROMAN;
-        bool same_fam = FcPatternGetString(match, FC_FAMILY, 0, &mfam) == FcResultMatch &&
-                        !strcasecmp((const char *)mfam, (const char *)base_family);
-        bool have_file = FcPatternGetString(match, FC_FILE, 0, &mfile) == FcResultMatch;
-        FcPatternGetInteger(match, FC_INDEX, 0, &midx);
-        FcPatternGetInteger(match, FC_WEIGHT, 0, &mweight);
-        FcPatternGetInteger(match, FC_SLANT, 0, &mslant);
-        if (same_fam && have_file &&
-            (strcmp((const char *)mfile, (const char *)base_file) != 0 || midx != base_idx)) {
-            FT_Face face = open_ft_file(f, (const char *)mfile, midx);
-            if (face) {
-                int fid = f->loaded++;
-                f->faces[fid] = face;
-                f->face_idx[fid] = -1;
-                f->style_face[s] = fid;
-                unsigned synth = 0;
+        const char *mfam = fc_str(match, FC_FAMILY);
+        const char *mfile = fc_str(match, FC_FILE);
+        int midx = fc_int(match, FC_INDEX, 0);
+        int mweight = fc_int(match, FC_WEIGHT, FC_WEIGHT_REGULAR);
+        int mslant = fc_int(match, FC_SLANT, FC_SLANT_ROMAN);
+        if (mfam && !strcasecmp(mfam, base_family) && mfile &&
+            (strcmp(mfile, base_file) != 0 || midx != base_idx)) {
+            char *dup = strdup(mfile);
+            if (dup) {
+                f->styles[s].path = dup;
+                f->styles[s].index = midx;
+                f->styles[s].face_id = -1; /* lazy open */
+                uint8_t synth = 0;
                 if ((s & 1) && mweight < FC_WEIGHT_SEMIBOLD)
                     synth |= 1u;
                 if ((s & 2) && mslant == FC_SLANT_ROMAN)
                     synth |= 2u;
-                f->style_synth[s] = synth;
+                f->styles[s].synth = synth;
             }
         }
         FcPatternDestroy(match);
     }
 }
 
-static void init_harfbuzz(struct mc_font *f)
+static void record_fallbacks(struct mc_font *f, FcFontSet *set, int primary_i)
 {
-    bool any_gsub = false;
-    for (int s = 0; s < 4; s++) {
-        int fid = f->style_face[s];
-        if (fid < 0 || fid >= f->loaded || f->face_hb[fid])
+    if (!set || set->nfont <= 1)
+        return;
+    size_t str_bytes = 0;
+    int count = 0;
+    for (int i = 0; i < set->nfont; i++) {
+        const char *file = i == primary_i ? NULL : fc_str(set->fonts[i], FC_FILE);
+        if (!file)
             continue;
-        hb_font_t *hf = hb_ft_font_create_referenced(f->faces[fid]);
-        if (!hf)
+        str_bytes += strlen(file) + 1;
+        count++;
+    }
+    if (!count)
+        return;
+    struct fb_font *fbs = calloc((size_t)count, sizeof *fbs);
+    char *strs = malloc(str_bytes);
+    if (!fbs || !strs) {
+        free(fbs);
+        free(strs);
+        return;
+    }
+    size_t off = 0;
+    int k = 0;
+    for (int i = 0; i < set->nfont; i++) {
+        const char *file = i == primary_i ? NULL : fc_str(set->fonts[i], FC_FILE);
+        if (!file)
             continue;
-        if (hb_ot_layout_has_substitution(hb_font_get_face(hf))) {
-            hb_ft_font_set_load_flags(hf, FT_LOAD_NO_BITMAP);
-            f->face_hb[fid] = hf;
-            any_gsub = true;
+        size_t len = strlen(file) + 1;
+        memcpy(strs + off, file, len);
+        struct fb_font *fb = &fbs[k++];
+        fb->path_off = (uint32_t)off;
+        fb->index = fc_int(set->fonts[i], FC_INDEX, 0);
+        fb->face_id = -1;
+        off += len;
+
+        FcCharSet *cs = NULL;
+        if (FcPatternGetCharSet(set->fonts[i], FC_CHARSET, 0, &cs) == FcResultMatch && cs) {
+            FcChar32 map[FC_CHARSET_MAP_SIZE];
+            FcChar32 next = 0;
+            for (FcChar32 base = FcCharSetFirstPage(cs, map, &next); base != FC_CHARSET_DONE;
+                 base = FcCharSetNextPage(cs, map, &next)) {
+                if (base < 0x10000u) {
+                    unsigned page = base >> 8;
+                    fb->bmp_pages[page >> 6] |= 1ULL << (page & 63);
+                } else {
+                    fb->has_astral = 1;
+                }
+            }
         } else {
-            hb_font_destroy(hf);
+            memset(fb->bmp_pages, 0xff, sizeof fb->bmp_pages);
+            fb->has_astral = 1;
         }
     }
-    if (any_gsub) {
-        f->hb_buf = hb_buffer_create();
-        f->has_gsub = f->hb_buf != NULL;
-    }
+    f->fallbacks = fbs;
+    f->fb_strings = strs;
+    f->fb_count = k;
 }
 
-static bool init_freetype(struct mc_font *f, const char *family, int ft_pixels)
+static bool init_freetype(struct mc_font *f, const char *family, int ft_pixels, bool want_styles)
 {
+    f->ft_tried = true;
     f->ft_pixels = ft_pixels < 8 ? 8 : ft_pixels > 48 ? 48 : ft_pixels;
-    if (FT_Init_FreeType(&f->lib) || !(f->config = FcInitLoadConfigAndFonts()))
+    if (!f->lib && FT_Init_FreeType(&f->lib))
         return false;
-    FcPattern *pat = FcPatternCreate();
-    if (!pat)
+    FcConfig *cfg = FcInitLoadConfigAndFonts();
+    if (!cfg)
         return false;
-    FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family);
-    FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
-    FcConfigSubstitute(f->config, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
+    FcPattern *pat = fc_make_pat(cfg, (const FcChar8 *)family, -1);
+    if (!pat) {
+        FcConfigDestroy(cfg);
+        FcFini();
+        return false;
+    }
     FcResult result;
-    f->set = FcFontSort(f->config, pat, FcTrue, NULL, &result);
+    FcFontSet *set = FcFontSort(cfg, pat, FcTrue, NULL, &result);
     FcPatternDestroy(pat);
-    return f->set && load_primary(f);
+
+    bool ok = false;
+    if (set) {
+        int primary_i = -1;
+        for (int i = 0; i < set->nfont; i++) {
+            const char *file = fc_str(set->fonts[i], FC_FILE);
+            if (!file)
+                continue;
+            FT_Face face = open_ft_file(f, file, fc_int(set->fonts[i], FC_INDEX, 0));
+            if (!face)
+                continue;
+            if (register_face(f, face) == 0) {
+                primary_i = i;
+                f->styles[0] = (struct style_spec){.face_id = 0, .synth = 0};
+                if (want_styles)
+                    record_style_specs(f, cfg, set->fonts[i]);
+                record_fallbacks(f, set, primary_i);
+                ok = true;
+            }
+            break;
+        }
+        FcFontSetDestroy(set);
+    }
+    FcConfigDestroy(cfg);
+    FcFini();
+    malloc_trim(0);
+    return ok;
 }
 
+static int ensure_style_face(struct mc_font *f, unsigned s)
+{
+    s &= 3u;
+    struct style_spec *sp = &f->styles[s];
+    if (sp->face_id >= 0)
+        return sp->face_id;
+    if (sp->face_id == -2 || !sp->path)
+        return 0;
+    FT_Face face = open_ft_file(f, sp->path, sp->index);
+    if (!face) {
+        sp->face_id = -2;
+        sp->synth = (uint8_t)s;
+        return 0;
+    }
+    int fid = register_face(f, face);
+    if (fid < 0) {
+        sp->face_id = -2;
+        sp->synth = (uint8_t)s;
+        return 0;
+    }
+    sp->face_id = (int8_t)fid;
+    return fid;
+}
+
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
 static int load_fallback(struct mc_font *f, uint32_t ch, FT_UInt *out_gid)
 {
-    if (!f->set || f->loaded >= FACES)
+    if (!f->fallbacks || f->loaded >= FACES)
         return -1;
-    for (int i = 0; i < f->set->nfont; i++) {
-        if (already_loaded(f, i))
+    bool astral = ch >= 0x10000u;
+    unsigned page = astral ? 0 : (ch >> 8);
+    uint64_t page_bit = 1ULL << (page & 63);
+    unsigned page_word = page >> 6;
+    for (int i = 0; i < f->fb_count; i++) {
+        struct fb_font *fb = &f->fallbacks[i];
+        if (fb->face_id != -1)
             continue;
-        FcCharSet *cs = NULL;
-        if (FcPatternGetCharSet(f->set->fonts[i], FC_CHARSET, 0, &cs) == FcResultMatch && cs &&
-            !FcCharSetHasChar(cs, ch))
+        if (astral ? !fb->has_astral : !(fb->bmp_pages[page_word] & page_bit))
             continue;
-        FT_Face face = open_pattern(f, i);
-        if (!face)
+        FT_Face face = open_ft_file(f, f->fb_strings + fb->path_off, fb->index);
+        if (!face) {
+            fb->face_id = -2;
             continue;
+        }
         FT_UInt index = FT_Get_Char_Index(face, ch);
         if (!index) {
             FT_Done_Face(face);
             continue;
         }
-        int fid = f->loaded++;
-        f->faces[fid] = face;
-        f->face_idx[fid] = i;
+        int fid = register_face(f, face);
+        if (fid < 0)
+            return -1;
+        fb->face_id = (int8_t)fid;
         *out_gid = index;
         return fid;
     }
@@ -574,18 +792,15 @@ struct mc_font *mc_font_open(const char *family, int pixels)
 {
     if (!family || !*family || pixels < 8 || pixels > 48)
         return NULL;
-    static bool cleanup_registered;
-    if (!cleanup_registered) {
-        if (atexit(FcFini))
-            return NULL;
-        cleanup_registered = true;
-    }
     struct mc_font *f = calloc(1, sizeof *f);
     if (!f)
         return NULL;
     f->pixels = pixels;
-    for (int s = 0; s < 4; s++)
-        f->style_synth[s] = (unsigned)s;
+    for (int s = 0; s < 4; s++) {
+        f->styles[s].face_id = -2;
+        f->styles[s].synth = (uint8_t)s;
+    }
+    memset(f->ascii_slot, -1, sizeof f->ascii_slot);
 
     char psf_path[PATH_MAX];
     bool explicit_psf = false;
@@ -604,18 +819,15 @@ struct mc_font *mc_font_open(const char *family, int pixels)
         f->baseline = (f->h * 4) / 5;
         if (f->w < 3 || f->w > 64 || f->h < 5 || f->h > 96)
             goto fail;
-        /* Optional FreeType fallback for Unicode glyphs absent from the PSF table. */
-        init_freetype(f, "monospace", (f->h * 4) / 5);
+        /* FreeType fallback for glyphs absent from PSF is loaded lazily on miss. */
         return f;
     }
     if (explicit_psf)
         goto fail;
 
-    if (!init_freetype(f, family, pixels))
+    if (!init_freetype(f, family, pixels, true))
         goto fail;
-    load_style_faces(f);
-    init_harfbuzz(f);
-    FT_Face face = f->faces[0];
+    FT_Face face = f->faces[0].ft;
     if (FT_Load_Char(face, 'M', FT_LOAD_DEFAULT))
         goto fail;
     f->w = (face->glyph->advance.x + 63) >> 6;
@@ -649,20 +861,67 @@ int mc_font_base_height(const struct mc_font *f)
     return f->has_psf ? (int)f->psf.h : f->h;
 }
 
-static struct glyph *render_glyph(struct mc_font *f, int face_id, FT_UInt gid, unsigned synth)
+static bool slab_alloc(struct mc_font *f, size_t size, uint32_t *out_off)
+{
+    if (!size) {
+        *out_off = UINT32_MAX;
+        return true;
+    }
+    if (size > GLYPH_SLAB_MAX)
+        return false;
+    if (f->slab_used + size > f->slab_cap) {
+        size_t need = f->slab_used + size;
+        if (need <= GLYPH_SLAB_MAX) {
+            size_t cap = f->slab_cap ? f->slab_cap * 2 : GLYPH_SLAB_INIT;
+            while (cap < need)
+                cap *= 2;
+            if (cap > GLYPH_SLAB_MAX)
+                cap = GLYPH_SLAB_MAX;
+            uint8_t *ns = realloc(f->glyph_slab, cap);
+            if (!ns)
+                return false;
+            f->glyph_slab = ns;
+            f->slab_cap = cap;
+        } else {
+            reset_glyph_cache(f);
+        }
+    }
+    *out_off = (uint32_t)f->slab_used;
+    f->slab_used += size;
+    return true;
+}
+
+static struct glyph *render_glyph(struct mc_font *f, int face_id, FT_UInt gid, unsigned synth,
+                                  int *out_slot)
 {
     if (face_id < 0 || face_id >= f->loaded)
         return NULL;
+    if (!f->cache) {
+        f->cache = calloc(GLYPHS, sizeof *f->cache);
+        if (!f->cache)
+            return NULL;
+    }
     size_t slot = (((size_t)gid * 2654435761u) ^ ((size_t)face_id * 2246822519u) ^
                    ((size_t)synth * 3266489917u)) &
                   (GLYPHS - 1);
     struct glyph *g = &f->cache[slot];
-    if (g->valid && g->face_id == face_id && g->gid == gid && g->synth == synth)
+    if ((g->h || g->w == 0xff) && g->gid == gid && g->face_id == (uint8_t)face_id &&
+        g->synth == (uint8_t)synth) {
+        if (out_slot)
+            *out_slot = (int)slot;
         return g;
-    FT_Face face = f->faces[face_id];
+    }
+
+    FT_Face face = f->faces[face_id].ft;
     if (FT_Load_Glyph(face, gid, FT_LOAD_NO_BITMAP)) {
-        free(g->alpha);
-        *g = (struct glyph){face_id, gid, synth, true, 0, 0, 0, 0, NULL};
+        *g = (struct glyph){.gid = gid,
+                            .alpha_off = UINT32_MAX,
+                            .face_id = (uint8_t)face_id,
+                            .synth = (uint8_t)synth,
+                            .w = 0xff,
+                            .h = 0};
+        if (out_slot)
+            *out_slot = (int)slot;
         return g;
     }
     FT_GlyphSlot slot_ft = face->glyph;
@@ -673,72 +932,98 @@ static struct glyph *render_glyph(struct mc_font *f, int face_id, FT_UInt gid, u
     if (FT_Render_Glyph(slot_ft, FT_RENDER_MODE_NORMAL))
         return NULL;
     FT_Bitmap *b = &slot_ft->bitmap;
-    if (b->width > 256 || b->rows > 96 || b->pitch < (int)b->width ||
+    if (b->width > 255 || b->rows > 96 || b->pitch < (int)b->width ||
         b->pixel_mode != FT_PIXEL_MODE_GRAY || slot_ft->bitmap_left < -256 ||
         slot_ft->bitmap_left > 256 || slot_ft->bitmap_top < -256 || slot_ft->bitmap_top > 256)
         return NULL;
     size_t size = (size_t)b->width * b->rows;
-    unsigned char *data = size ? malloc(size) : NULL;
-    if (size && !data)
+    uint32_t off = UINT32_MAX;
+    if (!slab_alloc(f, size, &off))
         return NULL;
-    if (size)
-        for (unsigned y = 0; y < b->rows; y++)
-            memcpy(data + y * b->width, b->buffer + y * b->pitch, b->width);
-    free(g->alpha);
-    *g = (struct glyph){face_id,
-                        gid,
-                        synth,
-                        true,
-                        (int)b->width,
-                        (int)b->rows,
-                        slot_ft->bitmap_left,
-                        slot_ft->bitmap_top,
-                        data};
+    if (size) {
+        uint8_t *dst = f->glyph_slab + off;
+        if (b->pitch == (int)b->width)
+            memcpy(dst, b->buffer, size);
+        else
+            for (unsigned y = 0; y < b->rows; y++)
+                memcpy(dst + y * b->width, b->buffer + y * b->pitch, b->width);
+    }
+    g = &f->cache[slot];
+    *g = (struct glyph){
+        .gid = gid,
+        .alpha_off = off,
+        .face_id = (uint8_t)face_id,
+        .synth = (uint8_t)synth,
+        .w = size ? (uint8_t)b->width : 0xff,
+        .h = (uint8_t)b->rows,
+        .left = (int16_t)slot_ft->bitmap_left,
+        .top = (int16_t)slot_ft->bitmap_top,
+    };
+    if (out_slot)
+        *out_slot = (int)slot;
     return g;
 }
 
 static struct glyph *lookup(struct mc_font *f, uint32_t ch, unsigned style)
 {
-    if (!f->loaded)
-        return NULL;
     unsigned s = style & 3u;
-    int primary_fid = f->style_face[s];
-    FT_UInt gid = FT_Get_Char_Index(f->faces[primary_fid], ch);
-    if (gid)
-        return render_glyph(f, primary_fid, gid, f->style_synth[s]);
+    if (!f->loaded) {
+        if (!f->has_psf || f->ft_tried)
+            return NULL;
+        if (!init_freetype(f, "monospace", (f->h * 4) / 5, false))
+            return NULL;
+    }
+    if (ch >= 0x20 && ch < 0x80) {
+        int16_t cached = f->ascii_slot[s][ch - 0x20];
+        if (cached >= 0 && f->cache) {
+            int fid = f->styles[s].face_id >= 0 ? f->styles[s].face_id : 0;
+            struct glyph *g = &f->cache[cached];
+            uint32_t expected_gid = f->faces[fid].ascii_gid[ch - 0x20];
+            if (expected_gid && g->gid == expected_gid && g->face_id == (uint8_t)fid &&
+                g->synth == f->styles[s].synth)
+                return g;
+        }
+    }
+    int primary_fid = ensure_style_face(f, s);
+    FT_UInt gid = (ch >= 0x20 && ch < 0x80) ? f->faces[primary_fid].ascii_gid[ch - 0x20]
+                                            : FT_Get_Char_Index(f->faces[primary_fid].ft, ch);
+    if (gid) {
+        int slot = -1;
+        struct glyph *g = render_glyph(f, primary_fid, gid, f->styles[s].synth, &slot);
+        if (g && ch >= 0x20 && ch < 0x80 && slot >= 0)
+            f->ascii_slot[s][ch - 0x20] = (int16_t)slot;
+        return g;
+    }
     for (int i = 0; i < f->loaded; i++) {
         if (i == primary_fid)
             continue;
-        gid = FT_Get_Char_Index(f->faces[i], ch);
+        gid = (ch >= 0x20 && ch < 0x80) ? f->faces[i].ascii_gid[ch - 0x20]
+                                        : FT_Get_Char_Index(f->faces[i].ft, ch);
         if (gid)
-            return render_glyph(f, i, gid, s);
+            return render_glyph(f, i, gid, s, NULL);
     }
     int fb = load_fallback(f, ch, &gid);
     if (fb >= 0)
-        return render_glyph(f, fb, gid, s);
-    gid = FT_Get_Char_Index(f->faces[primary_fid], 0xfffd);
-    return render_glyph(f, primary_fid, gid, f->style_synth[s]);
+        return render_glyph(f, fb, gid, s, NULL);
+    gid = FT_Get_Char_Index(f->faces[primary_fid].ft, 0xfffd);
+    return render_glyph(f, primary_fid, gid, f->styles[s].synth, NULL);
 }
 
-static uint32_t rgb(const uint8_t *v)
+static inline uint32_t rgb(const uint8_t *v)
 {
     return ((uint32_t)v[0] << 16) | ((uint32_t)v[1] << 8) | v[2];
 }
 
-static uint32_t blend(uint32_t bg, uint32_t fg, unsigned a)
-{
-    const uint32_t mask = 0xff00ff;
-    unsigned b = 255 - a;
-    if (!a)
-        return bg;
-    if (!b)
-        return fg;
-    return ((((fg & mask) * a + (bg & mask) * b) >> 8) & mask) |
-           ((((fg & 0xff00) * a + (bg & 0xff00) * b) >> 8) & 0xff00);
-}
+#if defined(__GNUC__) && !defined(__clang__)
+#define MC_HOT __attribute__((hot, noinline, optimize("O3")))
+#elif defined(__GNUC__)
+#define MC_HOT __attribute__((hot, noinline))
+#else
+#define MC_HOT
+#endif
 
-static void fill_box(uint32_t *dst, int stride, int width, int height, uint32_t bg, uint32_t fg,
-                     bool underline)
+static MC_HOT void fill_box(uint32_t *dst, int stride, int width, int height, uint32_t bg, uint32_t fg,
+                            bool underline)
 {
     for (int y = 0; y < height; y++) {
         uint32_t fill = (underline && y == height - 2) ? fg : bg;
@@ -748,27 +1033,38 @@ static void fill_box(uint32_t *dst, int stride, int width, int height, uint32_t 
     }
 }
 
-static void blit_glyph(const struct glyph *g, int origin_x, int origin_y, uint32_t fg,
-                       uint32_t *dst, int stride, int width, int height)
+static MC_HOT void blit_glyph(const struct glyph *g, const uint8_t *slab, int origin_x, int origin_y,
+                              uint32_t fg, uint32_t *dst, int stride, int width, int height)
 {
-    if (!g || !g->alpha || g->w <= 0 || g->h <= 0)
+    if (!g || g->alpha_off == UINT32_MAX || !g->h)
         return;
+    int gw = g->w, gh = g->h;
     int left = origin_x + g->left;
     int top = origin_y - g->top;
-    for (int y = 0; y < g->h; y++) {
-        int dy = top + y;
-        if (dy < 0 || dy >= height)
-            continue;
-        uint32_t *line = dst + (size_t)dy * (size_t)stride;
-        const unsigned char *alpha = g->alpha + (size_t)y * (size_t)g->w;
-        for (int x = 0; x < g->w; x++) {
+    int y0 = top < 0 ? -top : 0;
+    int y1 = top + gh > height ? height - top : gh;
+    int x0 = left < 0 ? -left : 0;
+    int x1 = left + gw > width ? width - left : gw;
+    if (y0 >= y1 || x0 >= x1)
+        return;
+    const uint32_t fg_rb = fg & 0xff00ffu;
+    const uint32_t fg_g = fg & 0xff00u;
+    const uint8_t *base = slab + g->alpha_off;
+    for (int y = y0; y < y1; y++) {
+        uint32_t *line = dst + (size_t)(top + y) * (size_t)stride + left;
+        const uint8_t *alpha = base + (size_t)y * (size_t)gw;
+        for (int x = x0; x < x1; x++) {
             unsigned a = alpha[x];
             if (!a)
                 continue;
-            int dx = left + x;
-            if (dx < 0 || dx >= width)
-                continue;
-            line[dx] = a == 255 ? fg : blend(line[dx], fg, a);
+            if (a == 255) {
+                line[x] = fg;
+            } else {
+                uint32_t bg = line[x];
+                unsigned b = 255u - a;
+                line[x] = ((((fg_rb * a + (bg & 0xff00ffu) * b) >> 8) & 0xff00ffu) |
+                           (((fg_g * a + (bg & 0xff00u) * b) >> 8) & 0xff00u));
+            }
         }
     }
 }
@@ -808,7 +1104,7 @@ static void paint_ft_glyph(struct mc_font *f, uint32_t ch, unsigned style, bool 
     if (!g)
         return;
     int ox = combining && g->left < 0 ? f->w : 0;
-    blit_glyph(g, ox, f->baseline, fg, dst, stride, width, f->h);
+    blit_glyph(g, f->glyph_slab, ox, f->baseline, fg, dst, stride, width, f->h);
 }
 
 static void paint(struct mc_font *f, const struct mc_cell *cell, uint32_t *dst, int stride,
@@ -847,28 +1143,61 @@ static void paint(struct mc_font *f, const struct mc_cell *cell, uint32_t *dst, 
     }
 }
 
-static bool cell_nonblank(const struct mc_cell *c)
+static inline bool cell_nonblank(const struct mc_cell *c)
 {
     return c->width > 0 && c->chars[0] != 0 && !(c->chars[0] == ' ' && !c->chars[1]);
 }
 
-static bool same_run_style(const struct mc_cell *a, const struct mc_cell *b)
+static inline bool cell_default_blank(const struct mc_cell *c)
+{
+    return c->width == 1 && (!c->chars[0] || (c->chars[0] == ' ' && !c->chars[1])) &&
+           !c->underline &&
+           (c->reverse ? (c->fg[0] == 17 && c->fg[1] == 17 && c->fg[2] == 17)
+                       : (c->bg[0] == 17 && c->bg[1] == 17 && c->bg[2] == 17));
+}
+
+static inline bool same_run_style(const struct mc_cell *a, const struct mc_cell *b)
 {
     return a->bold == b->bold && a->italic == b->italic && a->reverse == b->reverse &&
            a->underline == b->underline && !memcmp(a->fg, b->fg, 3) && !memcmp(a->bg, b->bg, 3);
 }
 
-static bool cell_shapeable(const struct mc_font *f, int fid, const struct mc_cell *c)
+static inline bool cell_in_face(const struct face_info *fi, const struct mc_cell *c)
 {
-    if (!f->face_hb[fid] || c->width != 1 || !c->chars[0] || c->chars[0] == ' ')
+    if (c->width != 1 || !c->chars[0] || c->chars[0] == ' ')
         return false;
-    FT_Face face = f->faces[fid];
-    for (int i = 0; i < 6 && c->chars[i]; i++)
-        if (!FT_Get_Char_Index(face, c->chars[i]))
+    uint32_t ch = c->chars[0];
+    if (ch >= 0x20 && ch < 0x80) {
+        if (!fi->ascii_gid[ch - 0x20])
+            return false;
+    } else if (!FT_Get_Char_Index(fi->ft, ch)) {
+        return false;
+    }
+    for (int i = 1; i < 6 && c->chars[i]; i++)
+        if (!FT_Get_Char_Index(fi->ft, c->chars[i]))
             return false;
     return true;
 }
 
+static bool run_needs_shaping(const struct face_info *fi, const struct mc_cell *cells, int len)
+{
+    for (int k = 0; k < len; k++) {
+        if (cells[k].chars[1])
+            return true;
+        uint32_t ch = cells[k].chars[0];
+        if (ch < 256) {
+            if (fi->gsub_latin1[ch >> 6] & (1ULL << (ch & 63)))
+                return true;
+        } else if (ch >= 0x0590 || fi->gsub_above255) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
 static void paint_shaped_run(struct mc_font *f, const struct mc_cell *cells, int len, unsigned s,
                              int fid, uint32_t *dst, int stride)
 {
@@ -877,6 +1206,11 @@ static void paint_shaped_run(struct mc_font *f, const struct mc_cell *cells, int
     int run_w = len * f->w;
     fill_box(dst, stride, run_w, f->h, bg, fg, cells[0].underline != 0);
 
+    if (!f->hb_buf) {
+        f->hb_buf = hb_buffer_create();
+        if (!f->hb_buf)
+            return;
+    }
     hb_buffer_reset(f->hb_buf);
     hb_buffer_set_content_type(f->hb_buf, HB_BUFFER_CONTENT_TYPE_UNICODE);
     hb_buffer_set_direction(f->hb_buf, HB_DIRECTION_LTR);
@@ -891,22 +1225,22 @@ static void paint_shaped_run(struct mc_font *f, const struct mc_cell *cells, int
         {HB_TAG('c', 'l', 'i', 'g'), 1, 0, (unsigned)-1},
         {HB_TAG('k', 'e', 'r', 'n'), 0, 0, (unsigned)-1},
     };
-    hb_shape(f->face_hb[fid], f->hb_buf, features, (unsigned)(sizeof features / sizeof *features));
+    hb_shape(f->faces[fid].hb, f->hb_buf, features, (unsigned)(sizeof features / sizeof *features));
 
     unsigned nglyphs = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(f->hb_buf, &nglyphs);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(f->hb_buf, &nglyphs);
-    unsigned synth = f->style_synth[s];
+    unsigned synth = f->styles[s].synth;
     int pen_x = 0;
     for (unsigned i = 0; i < nglyphs; i++) {
         if (info[i].cluster >= (unsigned)len)
             continue;
         if (i == 0 || info[i].cluster != info[i - 1].cluster)
             pen_x = (int)info[i].cluster * f->w;
-        struct glyph *g = render_glyph(f, fid, info[i].codepoint, synth);
+        struct glyph *g = render_glyph(f, fid, info[i].codepoint, synth, NULL);
         int ox = pen_x + ((pos[i].x_offset + 32) >> 6);
         int oy = f->baseline - ((pos[i].y_offset + 32) >> 6);
-        blit_glyph(g, ox, oy, fg, dst, stride, run_w, f->h);
+        blit_glyph(g, f->glyph_slab, ox, oy, fg, dst, stride, run_w, f->h);
         pen_x += (pos[i].x_advance + 32) >> 6;
     }
 }
@@ -924,6 +1258,68 @@ static bool ensure_band(struct mc_font *f, size_t pixels)
     return true;
 }
 
+static bool ensure_bg_line(struct mc_font *f, size_t fb_stride, uint32_t width, uint32_t margin_bg)
+{
+    if (f->bg_line && f->bg_line_stride == fb_stride && f->bg_line_width == width)
+        return true;
+    uint32_t *line = malloc(fb_stride * sizeof *line);
+    if (!line)
+        return false;
+    for (size_t x = 0; x < width; x++)
+        line[x] = margin_bg;
+    for (size_t x = width; x < fb_stride; x++)
+        line[x] = 0;
+    free(f->bg_line);
+    f->bg_line = line;
+    f->bg_line_stride = fb_stride;
+    f->bg_line_width = width;
+    return true;
+}
+
+static inline bool cell_eq(const struct mc_cell *a, const struct mc_cell *b)
+{
+    uint64_t x[4], y[4];
+    memcpy(x, a, 32);
+    memcpy(y, b, 32);
+    return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) == 0;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+static __attribute__((hot, noinline, optimize("O2"))) bool
+#elif defined(__GNUC__)
+static __attribute__((hot, noinline)) bool
+#else
+static bool
+#endif
+diff_row_fast(const struct mc_cell *src, struct mc_cell *dst, int cols,
+                                 int cur_col, bool check_nonlatin, bool *dirty, int *first_dirty,
+                                 int *last_dirty, bool *need_expand)
+{
+    bool any = false;
+    int f = cols, l = -1;
+    for (int col = 0; col < cols; col++) {
+        struct mc_cell c = src[col];
+        if (col == cur_col)
+            c.reverse = !c.reverse;
+        if (!cell_eq(&c, dst + col)) {
+            if (check_nonlatin && (c.chars[0] >= 256 || dst[col].chars[0] >= 256 || c.chars[1] ||
+                                   dst[col].chars[1]))
+                *need_expand = true;
+            dst[col] = c;
+            dirty[col] = true;
+            any = true;
+            if (col < f)
+                f = col;
+            l = col;
+        } else {
+            dirty[col] = false;
+        }
+    }
+    *first_dirty = f;
+    *last_dirty = l;
+    return any;
+}
+
 bool mc_pixels(struct mc_font *f, const struct mc_frame *frame, struct mc_frame *cache,
                uint32_t *pixels, uint32_t width, uint32_t height, uint32_t pitch, uint64_t size)
 {
@@ -933,142 +1329,196 @@ bool mc_pixels(struct mc_font *f, const struct mc_frame *frame, struct mc_frame 
         frame->rows * f->h > (int)height)
         return false;
     size_t fb_stride = pitch / 4;
-    size_t band_need = fb_stride * (size_t)f->h;
-    if (!ensure_band(f, band_need))
+    const uint32_t margin_bg = 0x111111u;
+    if (!ensure_bg_line(f, fb_stride, width, margin_bg))
         return false;
     bool fresh = cache->rows != frame->rows || cache->cols != frame->cols || !cache->cells;
     if (!mc_cache(cache, frame))
         return false;
+#ifdef MADV_HUGEPAGE
+    if (fresh && size >= 2u * 1024 * 1024) {
+        uintptr_t p = (uintptr_t)pixels;
+        uintptr_t aligned = (p + 4095u) & ~(uintptr_t)4095u;
+        uintptr_t end = (p + (uintptr_t)size) & ~(uintptr_t)4095u;
+        if (end > aligned)
+            (void)madvise((void *)aligned, (size_t)(end - aligned), MADV_HUGEPAGE);
+    }
+#endif
 
-    const uint32_t margin_bg = 0x111111u;
     size_t grid_w = (size_t)frame->cols * (size_t)f->w;
     size_t grid_h = (size_t)frame->rows * (size_t)f->h;
     size_t row_bytes = (size_t)frame->cols * sizeof(struct mc_cell);
 
     for (int row = 0; row < frame->rows; row++) {
         int base = row * frame->cols;
-        if (!fresh && !(frame->cursor && row == frame->cursor_row) &&
-            !(cache->cursor && row == cache->cursor_row) &&
-            memcmp(frame->cells + base, cache->cells + base, row_bytes) == 0)
+        bool cur_row = frame->cursor && row == frame->cursor_row;
+        bool old_cur_row = !fresh && cache->cursor && row == cache->cursor_row;
+        const struct mc_cell *src = frame->cells + base;
+        struct mc_cell *dst = cache->cells + base;
+        if (!fresh && !cur_row && !old_cur_row && memcmp(src, dst, row_bytes) == 0)
             continue;
-        struct mc_cell row_cells[MC_MAX_COLS];
+
         bool dirty[MC_MAX_COLS];
-        bool link[MC_MAX_COLS];
         bool any = false;
-        for (int col = 0; col < frame->cols; col++) {
-            struct mc_cell c = frame->cells[base + col];
-            if (frame->cursor && row == frame->cursor_row && col == frame->cursor_col)
-                c.reverse = !c.reverse;
-            row_cells[col] = c;
-            bool old_nb = !fresh && cell_nonblank(&cache->cells[base + col]);
-            link[col] = old_nb || cell_nonblank(&c);
-            if (fresh || memcmp(&c, cache->cells + base + col, sizeof c) != 0) {
-                cache->cells[base + col] = c;
-                dirty[col] = true;
-                any = true;
-            } else {
-                dirty[col] = false;
-            }
+        int first_dirty = frame->cols, last_dirty = -1;
+        bool need_expand = false;
+        if (fresh) {
+            memcpy(dst, src, row_bytes);
+            if (cur_row && frame->cursor_col >= 0 && frame->cursor_col < frame->cols)
+                dst[frame->cursor_col].reverse = !dst[frame->cursor_col].reverse;
+            memset(dirty, 1, (size_t)frame->cols);
+            any = true;
+            first_dirty = 0;
+            last_dirty = frame->cols - 1;
+        } else {
+            if (!f->has_psf && f->loaded > 0 && f->faces[0].hb_state == 0)
+                ensure_harfbuzz(f, 0);
+            need_expand = !f->has_psf && f->any_gsub_latin;
+            bool check_nonlatin = !f->has_psf && f->any_gsub && !f->any_gsub_latin;
+            int cur_col = cur_row ? frame->cursor_col : -1;
+            any = diff_row_fast(src, dst, frame->cols, cur_col, check_nonlatin, dirty, &first_dirty,
+                                &last_dirty, &need_expand);
         }
         if (!any)
             continue;
         /* Expand dirty spans across contiguous non-blank tokens when GSUB
-         * ligatures are active so partial edits/cursor motion cleanly break
-         * and reform multi-cell ligatures without artifacts. */
-        if (f->has_gsub && !fresh) {
-            for (int col = 1; col < frame->cols; col++)
-                if (dirty[col - 1] && link[col - 1] && link[col])
-                    dirty[col] = true;
-            for (int col = frame->cols - 2; col >= 0; col--)
-                if (dirty[col + 1] && link[col + 1] && link[col])
-                    dirty[col] = true;
+         * ligatures may be active so partial edits/cursor motion cleanly
+         * break and reform multi-cell ligatures without artifacts. */
+        if (need_expand) {
+            for (int col = first_dirty; col < frame->cols - 1; col++)
+                if (dirty[col] && cell_nonblank(&dst[col + 1])) {
+                    dirty[col + 1] = true;
+                    if (col + 1 > last_dirty)
+                        last_dirty = col + 1;
+                }
+            for (int col = last_dirty; col > 0; col--)
+                if (dirty[col] && cell_nonblank(&dst[col - 1])) {
+                    dirty[col - 1] = true;
+                    if (col - 1 < first_dirty)
+                        first_dirty = col - 1;
+                }
         }
         /* Keep wide-character cell pairs intact across partial updates. */
-        for (int col = 0; col < frame->cols; col++) {
-            if (!dirty[col])
-                continue;
-            if (!row_cells[col].width && col > 0)
-                dirty[col - 1] = true;
-            if (row_cells[col].width == 2 && col + 1 < frame->cols)
-                dirty[col + 1] = true;
+        if (!fresh) {
+            for (int col = first_dirty; col <= last_dirty; col++) {
+                if (!dirty[col])
+                    continue;
+                if (!dst[col].width && col > 0) {
+                    dirty[col - 1] = true;
+                    if (col - 1 < first_dirty)
+                        first_dirty = col - 1;
+                }
+                if (dst[col].width == 2 && col + 1 < frame->cols) {
+                    dirty[col + 1] = true;
+                    if (col + 1 > last_dirty)
+                        last_dirty = col + 1;
+                }
+            }
         }
-        /* Render each contiguous dirty span into cached RAM, then stream
-         * write-only to the DRM framebuffer (zero uncached VRAM reads). */
+
         size_t row_y = (size_t)row * (size_t)f->h;
-        int col = 0;
-        while (col < frame->cols) {
+        int col = first_dirty;
+        while (col <= last_dirty) {
             if (!dirty[col]) {
                 col++;
                 continue;
             }
             int c0 = col;
-            while (col < frame->cols && dirty[col])
+            while (col <= last_dirty && dirty[col])
                 col++;
             int c1 = col;
-            bool full_row = (c0 == 0 && c1 == frame->cols);
-            int stride = full_row ? (int)fb_stride : (c1 - c0) * f->w;
-            for (int c = c0; c < c1;) {
-                if (f->has_gsub) {
-                    unsigned s = (unsigned)row_cells[c].bold | ((unsigned)row_cells[c].italic << 1);
-                    int fid = f->style_face[s];
-                    if (cell_shapeable(f, fid, &row_cells[c])) {
-                        int r1 = c + 1;
-                        while (r1 < c1 && same_run_style(&row_cells[c], &row_cells[r1]) &&
-                               cell_shapeable(f, fid, &row_cells[r1]))
-                            r1++;
-                        if (r1 - c >= 2) {
-                            paint_shaped_run(f, row_cells + c, r1 - c, s, fid,
-                                             f->band + (size_t)(c - c0) * (size_t)f->w, stride);
-                            c = r1;
-                            continue;
+
+            /* Split trailing default-bg blank cells out of the band so they
+             * stream straight from the L1-resident bg_line without bouncing
+             * through f->band. */
+            int active_end = c1;
+            while (active_end > c0 && cell_default_blank(&dst[active_end - 1]))
+                active_end--;
+
+            size_t x0 = (size_t)c0 * (size_t)f->w;
+            size_t active_px = (size_t)(active_end - c0) * (size_t)f->w;
+            size_t span_end_px = (c0 == 0 && c1 == frame->cols) ? fb_stride
+                                 : (c1 == frame->cols && grid_w < fb_stride && fresh)
+                                     ? fb_stride
+                                     : (size_t)c1 * (size_t)f->w;
+            size_t tail_px = span_end_px > x0 + active_px ? span_end_px - (x0 + active_px) : 0;
+
+            if (active_px) {
+                if (!ensure_band(f, active_px * (size_t)f->h))
+                    return false;
+                int stride = (int)active_px;
+                for (int c = c0; c < active_end;) {
+                    /* Coalesce runs of identical blank cells into a single fill_box. */
+                    if (dst[c].width == 1 && !cell_nonblank(&dst[c])) {
+                        int b1 = c + 1;
+                        while (b1 < active_end && dst[b1].width == 1 && !cell_nonblank(&dst[b1]) &&
+                               same_run_style(&dst[c], &dst[b1]))
+                            b1++;
+                        uint32_t fg = rgb(dst[c].reverse ? dst[c].bg : dst[c].fg);
+                        uint32_t bg = rgb(dst[c].reverse ? dst[c].fg : dst[c].bg);
+                        fill_box(f->band + (size_t)(c - c0) * (size_t)f->w, stride,
+                                 (b1 - c) * f->w, f->h, bg, fg, dst[c].underline != 0);
+                        c = b1;
+                        continue;
+                    }
+                    if (!f->has_psf && c + 1 < active_end && dst[c].width == 1 &&
+                        cell_nonblank(&dst[c]) && same_run_style(&dst[c], &dst[c + 1])) {
+                        unsigned s = (unsigned)dst[c].bold | ((unsigned)dst[c].italic << 1);
+                        int fid = ensure_style_face(f, s);
+                        ensure_harfbuzz(f, fid);
+                        struct face_info *fi = &f->faces[fid];
+                        if (fi->hb_state == 2 && cell_in_face(fi, &dst[c])) {
+                            int r1 = c + 1;
+                            while (r1 < active_end && same_run_style(&dst[c], &dst[r1]) &&
+                                   cell_in_face(fi, &dst[r1]))
+                                r1++;
+                            if (r1 - c >= 2) {
+                                if (run_needs_shaping(fi, dst + c, r1 - c)) {
+                                    paint_shaped_run(f, dst + c, r1 - c, s, fid,
+                                                     f->band + (size_t)(c - c0) * (size_t)f->w,
+                                                     stride);
+                                } else {
+                                    for (int k = c; k < r1; k++)
+                                        paint(f, &dst[k], f->band + (size_t)(k - c0) * (size_t)f->w,
+                                              stride, f->w);
+                                }
+                                c = r1;
+                                continue;
+                            }
                         }
                     }
-                }
-                if (!row_cells[c].width && c > c0 && row_cells[c - 1].width == 2) {
-                    c++;
-                    continue;
-                }
-                int span = row_cells[c].width == 2 && c + 1 < frame->cols ? 2 : 1;
-                if (c + span > c1)
-                    span = c1 - c;
-                struct mc_cell cell = row_cells[c];
-                if (!cell.width)
-                    memset(cell.chars, 0, sizeof cell.chars);
-                paint(f, &cell, f->band + (size_t)(c - c0) * (size_t)f->w, stride, span * f->w);
-                c++;
-            }
-            if (full_row) {
-                /* Fill right margin and zero pitch padding inside cached RAM so
-                 * the entire row streams in one contiguous 64-byte-aligned memcpy. */
-                if (grid_w < fb_stride) {
-                    for (int y = 0; y < f->h; y++) {
-                        uint32_t *line = f->band + (size_t)y * fb_stride;
-                        for (size_t x = grid_w; x < width; x++)
-                            line[x] = margin_bg;
-                        for (size_t x = width; x < fb_stride; x++)
-                            line[x] = 0;
+                    if (!dst[c].width && c > c0 && dst[c - 1].width == 2) {
+                        c++;
+                        continue;
                     }
+                    int span = dst[c].width == 2 && c + 1 < frame->cols ? 2 : 1;
+                    if (c + span > active_end)
+                        span = active_end - c;
+                    struct mc_cell cell = dst[c];
+                    if (!cell.width)
+                        memset(cell.chars, 0, sizeof cell.chars);
+                    paint(f, &cell, f->band + (size_t)(c - c0) * (size_t)f->w, stride,
+                          span * f->w);
+                    c++;
                 }
-                memcpy(pixels + row_y * fb_stride, f->band, (size_t)f->h * pitch);
-            } else {
-                size_t x0 = (size_t)c0 * (size_t)f->w;
-                size_t copy_bytes = (size_t)stride * sizeof(uint32_t);
-                for (int y = 0; y < f->h; y++)
-                    memcpy(pixels + (row_y + (size_t)y) * fb_stride + x0,
-                           f->band + (size_t)y * (size_t)stride, copy_bytes);
+            }
+
+            /* Stream write-only to DRM framebuffer (zero uncached VRAM reads). */
+            size_t active_bytes = active_px * sizeof(uint32_t);
+            size_t tail_bytes = tail_px * sizeof(uint32_t);
+            const uint32_t *bg_src = f->bg_line + x0 + active_px;
+            for (int y = 0; y < f->h; y++) {
+                uint32_t *dst_row = pixels + (row_y + (size_t)y) * fb_stride + x0;
+                if (active_bytes)
+                    memcpy(dst_row, f->band + (size_t)y * active_px, active_bytes);
+                if (tail_bytes)
+                    memcpy(dst_row + active_px, bg_src, tail_bytes);
             }
         }
     }
     if (fresh && grid_h < height) {
-        /* Fill only the unused bottom margin instead of memset-ing the entire
-         * 16 MiB framebuffer black (eliminates zoom flash and saves VRAM writes). */
-        uint32_t *line = f->band;
-        for (size_t x = 0; x < width; x++)
-            line[x] = margin_bg;
-        for (size_t x = width; x < fb_stride; x++)
-            line[x] = 0;
         for (size_t y = grid_h; y < height; y++)
-            memcpy(pixels + y * fb_stride, line, pitch);
+            memcpy(pixels + y * fb_stride, f->bg_line, pitch);
     }
     cache->cursor = frame->cursor;
     cache->cursor_row = frame->cursor_row;

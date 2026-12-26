@@ -286,6 +286,10 @@ void mc_term_free(struct mc_term *t)
             }
         }
         mc_history_destroy(&t->history);
+        if (t->clip) {
+            explicit_bzero(t->clip, t->clip_cap);
+            free(t->clip);
+        }
         explicit_bzero(t, sizeof *t);
         free(t);
     }
@@ -332,6 +336,21 @@ bool mc_term_resize(struct mc_term *t, int rows, int cols)
     return !t->failed;
 }
 
+static void search_update(struct mc_term *t)
+{
+    struct mc_history *h = &t->history;
+    uint64_t origin = t->search_origin < h->first ? h->first : t->search_origin;
+    if (!t->query[0]) {
+        h->top = origin;
+        t->search_miss = false;
+        return;
+    }
+    h->top = h->next;
+    t->search_miss = !mc_history_find(h, t->query, true);
+    if (t->search_miss)
+        h->top = origin;
+}
+
 static void edit_query(struct mc_term *t, const struct mc_key *key)
 {
     struct mc_history *h = &t->history;
@@ -339,8 +358,7 @@ static void edit_query(struct mc_term *t, const struct mc_key *key)
     switch (key->sym) {
     case XKB_KEY_Escape:
         h->top = t->search_origin < h->first ? h->first : t->search_origin;
-        t->searching = false;
-        t->search_miss = false;
+        t->searching = t->search_miss = false;
         break;
     case XKB_KEY_Return:
         if (t->query[0]) {
@@ -349,8 +367,7 @@ static void edit_query(struct mc_term *t, const struct mc_key *key)
             if (!mc_history_find(h, t->query, true))
                 h->top = restore;
         }
-        t->searching = false;
-        t->search_miss = false;
+        t->searching = t->search_miss = false;
         break;
     case XKB_KEY_BackSpace:
         if (n) {
@@ -358,19 +375,7 @@ static void edit_query(struct mc_term *t, const struct mc_key *key)
                 --n;
             } while (n && ((unsigned char)t->query[n] & 0xc0) == 0x80);
             t->query[n] = 0;
-            uint64_t origin = t->search_origin < h->first ? h->first : t->search_origin;
-            if (!n) {
-                h->top = origin;
-                t->search_miss = false;
-            } else {
-                h->top = h->next;
-                if (mc_history_find(h, t->query, true))
-                    t->search_miss = false;
-                else {
-                    h->top = origin;
-                    t->search_miss = true;
-                }
-            }
+            search_update(t);
         }
         break;
     default:
@@ -378,14 +383,7 @@ static void edit_query(struct mc_term *t, const struct mc_key *key)
             size_t add = strlen(key->text);
             if (add && add <= MC_MAX_QUERY - n) {
                 memcpy(t->query + n, key->text, add + 1);
-                uint64_t origin = t->search_origin < h->first ? h->first : t->search_origin;
-                h->top = h->next;
-                if (mc_history_find(h, t->query, true))
-                    t->search_miss = false;
-                else {
-                    h->top = origin;
-                    t->search_miss = true;
-                }
+                search_update(t);
             }
         }
     }
@@ -458,6 +456,10 @@ bool mc_term_key(struct mc_term *t, const struct mc_key *key)
 unsigned mc_term_flags(const struct mc_term *t)
 {
     return t->modes[t->alternate].current;
+}
+bool mc_term_ok(const struct mc_term *t)
+{
+    return !t->failed;
 }
 bool mc_term_alternate(const struct mc_term *t)
 {

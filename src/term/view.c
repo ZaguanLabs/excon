@@ -2,91 +2,285 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <utf8proc.h>
 #include <xkbcommon/xkbcommon.h>
 
-/* Each saved cell has one byte for UTF-8 length, width and a style-change
- * flag. An erased cell takes no bytes in the searchable string at line end. */
-enum { WIDE = 32, GAP = 64, STYLE = 128 };
+/* Compact RLE history style metadata (0 bytes when a row is plain default text):
+ *   0x00..0x7f : run of (b + 1) plain width=1 single-codepoint cells in current style
+ *   0x80       : gap cell (width=0, 0 codepoints)
+ *   0x81       : wide cell (width=2, 1 codepoint)
+ *   0x82..0x86 : width=1 combining cell with (b - 0x80) codepoints (2..6)
+ *   0x87..0x8b : width=2 combining cell with (b - 0x85) codepoints (2..6)
+ *   0xc0       : reset style to default (fg=221,221,221 bg=17,17,17 attr=0)
+ *   0xc1..0xc7 : delta style mask (bit0=fg RGB, bit1=bg RGB, bit2=attr)
+ *   0xc8       : reset fg to default
+ *   0xc9       : reset bg to default
+ *   0xe0..0xef : set fg to ANSI palette color (b & 15)
+ *   0xf0..0xff : set bg to ANSI palette color (b & 15) */
+enum {
+    OP_GAP = 0x80,
+    OP_WIDE = 0x81,
+    OP_COMB1 = 0x80, /* + count (2..6) */
+    OP_COMB2 = 0x85, /* + count (2..6) */
+    OP_RESET = 0xc0,
+    OP_DELTA = 0xc0,
+    OP_FG_DEF = 0xc8,
+    OP_BG_DEF = 0xc9,
+    OP_FG_ANSI = 0xe0,
+    OP_BG_ANSI = 0xf0,
+};
+
 struct style {
     uint8_t fg[3], bg[3], attr;
 };
 
-bool mc_capture_row(struct mc_term *t, int row)
+static const struct style DEF_STYLE = {.fg = {221, 221, 221}, .bg = {17, 17, 17}, .attr = 0};
+
+static size_t utf8_encode(uint32_t ch, uint8_t out[4])
 {
-    unsigned char extra[MAX_COLS * (1 + sizeof(struct style))];
-    char text[MAX_COLS * 24 + 1];
-    size_t n = 0, used = 0, last = 0, last_used = 0;
-    const struct style def = {.fg = {221, 221, 221}, .bg = {17, 17, 17}, .attr = 0};
-    struct style prev = {0};
-    VTermColor raw_fg = {0}, raw_bg = {0};
-    uint8_t rgb_fg[3] = {0}, rgb_bg[3] = {0};
-    bool have_raw = false;
-    for (int col = 0; col < t->cols; col++) {
-        VTermScreenCell v = {0};
-        if (!vterm_screen_get_cell(t->screen, (VTermPos){row, col}, &v))
-            return false;
-        if (!have_raw || !vterm_color_is_equal(&v.fg, &raw_fg)) {
-            raw_fg = v.fg;
-            VTermColor tmp = v.fg;
-            vterm_screen_convert_color_to_rgb(t->screen, &tmp);
-            rgb_fg[0] = tmp.rgb.red;
-            rgb_fg[1] = tmp.rgb.green;
-            rgb_fg[2] = tmp.rgb.blue;
-        }
-        if (!have_raw || !vterm_color_is_equal(&v.bg, &raw_bg)) {
-            raw_bg = v.bg;
-            VTermColor tmp = v.bg;
-            vterm_screen_convert_color_to_rgb(t->screen, &tmp);
-            rgb_bg[0] = tmp.rgb.red;
-            rgb_bg[1] = tmp.rgb.green;
-            rgb_bg[2] = tmp.rgb.blue;
-        }
-        have_raw = true;
-        uint8_t width = v.chars[0] == UINT32_MAX ? 0 : (uint8_t)v.width;
-        size_t index = used++;
-        extra[index] = width == 2 ? WIDE : !width ? GAP : 0;
-        struct style s = {.fg = {rgb_fg[0], rgb_fg[1], rgb_fg[2]},
-                          .bg = {rgb_bg[0], rgb_bg[1], rgb_bg[2]},
-                          .attr = (uint8_t)(v.attrs.bold | (v.attrs.italic << 1) |
-                                            (v.attrs.reverse << 2) | (v.attrs.underline << 3))};
-        if (!col || memcmp(&s, &prev, sizeof s)) {
-            extra[index] |= STYLE;
-            memcpy(extra + used, &s, sizeof s);
-            used += sizeof s;
-            prev = s;
-        }
-        size_t start = n;
-        if (width) {
-            if (!v.chars[0]) {
-                text[n++] = ' ';
-            } else if (v.chars[0] < 0x80 && !v.chars[1]) {
-                text[n++] = (char)v.chars[0];
-                last = n;
-            } else {
-                for (int i = 0; i < 6 && v.chars[i]; i++) {
-                    uint32_t ch = v.chars[i];
-                    if (ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff))
-                        ch = 0xfffd;
-                    utf8proc_ssize_t enc = utf8proc_encode_char(ch, (uint8_t *)text + n);
-                    if (enc > 0) {
-                        n += (size_t)enc;
-                        last = n;
-                    }
-                }
-            }
-        }
-        extra[index] |= (unsigned char)(n - start);
-        if (last == n || width != 1 || memcmp(&s, &def, sizeof s))
-            last_used = used;
+    if (ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff))
+        ch = 0xfffd;
+    if (ch < 0x80) {
+        out[0] = (uint8_t)ch;
+        return 1;
     }
-    bool cont = vterm_state_get_lineinfo(t->state, row)->continuation;
-    return mc_history_append(&t->history, text, last, cont, extra, last_used);
+    if (ch < 0x800) {
+        out[0] = (uint8_t)(0xc0 | (ch >> 6));
+        out[1] = (uint8_t)(0x80 | (ch & 0x3f));
+        return 2;
+    }
+    if (ch < 0x10000) {
+        out[0] = (uint8_t)(0xe0 | (ch >> 12));
+        out[1] = (uint8_t)(0x80 | ((ch >> 6) & 0x3f));
+        out[2] = (uint8_t)(0x80 | (ch & 0x3f));
+        return 3;
+    }
+    out[0] = (uint8_t)(0xf0 | (ch >> 18));
+    out[1] = (uint8_t)(0x80 | ((ch >> 12) & 0x3f));
+    out[2] = (uint8_t)(0x80 | ((ch >> 6) & 0x3f));
+    out[3] = (uint8_t)(0x80 | (ch & 0x3f));
+    return 4;
 }
 
-static struct mc_cell blank(void)
+static int utf8_decode(const uint8_t *p, size_t len, uint32_t *out)
 {
-    return (struct mc_cell){.width = 1, .fg = {221, 221, 221}, .bg = {17, 17, 17}};
+    if (!len)
+        return 0;
+    uint8_t b0 = p[0];
+    if (b0 < 0x80) {
+        *out = b0;
+        return 1;
+    }
+    int n = (b0 & 0xe0) == 0xc0 ? 2 : (b0 & 0xf0) == 0xe0 ? 3 : (b0 & 0xf8) == 0xf0 ? 4 : 0;
+    if (!n || (size_t)n > len)
+        return -1;
+    uint32_t cp = b0 & (0x7fu >> n);
+    for (int i = 1; i < n; i++) {
+        if ((p[i] & 0xc0) != 0x80)
+            return -1;
+        cp = (cp << 6) | (p[i] & 0x3fu);
+    }
+    static const uint32_t min_cp[5] = {0, 0, 0x80, 0x800, 0x10000};
+    if (cp < min_cp[n] || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+        return -1;
+    *out = cp;
+    return n;
+}
+
+static inline void flush_plain_run(unsigned char *extra, size_t *used, int *run)
+{
+    while (*run > 0) {
+        int chunk = *run > 128 ? 128 : *run;
+        extra[(*used)++] = (unsigned char)(chunk - 1);
+        *run -= chunk;
+    }
+}
+
+static bool rgb_eq(const uint8_t a[3], const uint8_t b[3])
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+}
+
+static unsigned emit_color_tag(unsigned char *extra, size_t *used, uint8_t ansi, unsigned op_ansi,
+                               unsigned op_def, unsigned bit)
+{
+    if (ansi < 16)
+        extra[(*used)++] = (unsigned char)(op_ansi | ansi);
+    else if (ansi == 16)
+        extra[(*used)++] = (unsigned char)op_def;
+    else
+        return bit;
+    return 0;
+}
+
+bool mc_capture_row(struct mc_term *t, int row)
+{
+    bool cont = vterm_state_get_lineinfo(t->state, row)->continuation;
+    char plain_text[MAX_COLS];
+    int plain_len = vterm_screen_capture_plain_ascii(t->screen, row, plain_text, t->cols);
+    if (plain_len >= 0)
+        return mc_history_append(&t->history, plain_text, (size_t)plain_len, cont, NULL, 0);
+
+    int active = vterm_screen_row_active(t->screen, row);
+    if (active <= 0)
+        return mc_history_append(&t->history, "", 0, cont, NULL, 0);
+
+    unsigned char stack_buf[2048];
+    size_t extra_need = (size_t)active * 9 + 16;
+    size_t text_need = (size_t)active * 24 + 1;
+    unsigned char *heap = NULL;
+    if (extra_need + text_need > sizeof stack_buf && !(heap = malloc(extra_need + text_need)))
+        return false;
+    unsigned char *extra = heap ? heap : stack_buf;
+    char *text = (char *)(extra + extra_need);
+    bool ok = false;
+
+    struct style cur = DEF_STYLE;
+    size_t n = 0, last = 0, used = 0;
+    int plain_run = 0;
+    bool all_plain = true;
+
+    VTermFastCell chunk[64];
+    for (int base = 0; base < active; base += 64) {
+        int end = base + 64 < active ? base + 64 : active;
+        if (!vterm_screen_get_row_span(t->screen, row, base, end, chunk))
+            goto out;
+        for (int i = 0; i < end - base; i++) {
+            const VTermFastCell *v = &chunk[i];
+            bool fg_diff = !rgb_eq(v->fg, cur.fg);
+            bool bg_diff = !rgb_eq(v->bg, cur.bg);
+            bool attr_diff = v->attr != cur.attr;
+            if (fg_diff || bg_diff || attr_diff) {
+                all_plain = false;
+                flush_plain_run(extra, &used, &plain_run);
+                if (rgb_eq(v->fg, DEF_STYLE.fg) && rgb_eq(v->bg, DEF_STYLE.bg) && !v->attr) {
+                    extra[used++] = OP_RESET;
+                } else {
+                    unsigned delta = (attr_diff ? 4u : 0u);
+                    if (fg_diff)
+                        delta |= emit_color_tag(extra, &used, v->fg_ansi, OP_FG_ANSI, OP_FG_DEF, 1);
+                    if (bg_diff)
+                        delta |= emit_color_tag(extra, &used, v->bg_ansi, OP_BG_ANSI, OP_BG_DEF, 2);
+                    if (delta) {
+                        extra[used++] = (unsigned char)(OP_DELTA | delta);
+                        if (delta & 1) {
+                            memcpy(extra + used, v->fg, 3);
+                            used += 3;
+                        }
+                        if (delta & 2) {
+                            memcpy(extra + used, v->bg, 3);
+                            used += 3;
+                        }
+                        if (delta & 4)
+                            extra[used++] = v->attr;
+                    }
+                }
+                memcpy(cur.fg, v->fg, 3);
+                memcpy(cur.bg, v->bg, 3);
+                cur.attr = v->attr;
+            }
+
+            if (!v->width) {
+                all_plain = false;
+                flush_plain_run(extra, &used, &plain_run);
+                extra[used++] = OP_GAP;
+                continue;
+            }
+            if (!v->chars[0]) {
+                text[n++] = ' ';
+                plain_run++;
+                continue;
+            }
+            if (v->width == 1 && !v->chars[1]) {
+                if (v->chars[0] < 0x80)
+                    text[n++] = (char)v->chars[0];
+                else
+                    n += utf8_encode(v->chars[0], (uint8_t *)text + n);
+                last = n;
+                plain_run++;
+                continue;
+            }
+            all_plain = false;
+            flush_plain_run(extra, &used, &plain_run);
+            int k = 0;
+            for (; k < 6 && v->chars[k]; k++)
+                n += utf8_encode(v->chars[k], (uint8_t *)text + n);
+            last = n;
+            extra[used++] =
+                (unsigned char)(k == 1 ? OP_WIDE : (v->width == 2 ? OP_COMB2 : OP_COMB1) + k);
+        }
+    }
+    flush_plain_run(extra, &used, &plain_run);
+
+    /* Plain default-style single-codepoint rows need zero style metadata. */
+    if (all_plain && last == n)
+        used = 0;
+    ok = mc_history_append(&t->history, text, last, cont, used ? extra : NULL, used);
+out:
+    free(heap);
+    return ok;
+}
+
+static inline struct mc_cell blank(void)
+{
+    return (struct mc_cell){.fg = {221, 221, 221}, .bg = {17, 17, 17}, .width = 1};
+}
+
+static inline void apply_style(struct mc_cell *c, const struct style *s, uint8_t width)
+{
+    memcpy(c->fg, s->fg, 3);
+    memcpy(c->bg, s->bg, 3);
+    c->width = width & 3u;
+    c->bold = s->attr & 1u;
+    c->italic = (s->attr >> 1) & 1u;
+    c->reverse = (s->attr >> 2) & 1u;
+    c->underline = (s->attr >> 3) & 3u;
+    c->pad_bits = 0;
+    c->pad = 0;
+}
+
+static bool load_row_live(struct mc_term *t, int row, struct mc_cell *cells, bool *cont,
+                          int prev_len, int *out_len)
+{
+    if (row < 0 || row >= t->rows)
+        return false;
+    *cont = vterm_state_get_lineinfo(t->state, row)->continuation;
+    int active = vterm_screen_row_active(t->screen, row);
+    if (active > t->cols)
+        active = t->cols;
+    VTermFastCell chunk[64];
+    for (int base = 0; base < active; base += 64) {
+        int end = base + 64 < active ? base + 64 : active;
+        if (!vterm_screen_get_row_span(t->screen, row, base, end, chunk))
+            return false;
+        for (int i = 0; i < end - base; i++) {
+            const VTermFastCell *v = &chunk[i];
+            struct mc_cell *out = cells + base + i;
+            memcpy(out->chars, v->chars, sizeof out->chars);
+            struct style st;
+            memcpy(st.fg, v->fg, 3);
+            memcpy(st.bg, v->bg, 3);
+            st.attr = v->attr;
+            apply_style(out, &st, v->width);
+        }
+    }
+    int clear_end = prev_len > t->cols ? t->cols : prev_len;
+    if (active < clear_end) {
+        struct mc_cell blk = blank();
+        for (int x = active; x < clear_end; x++)
+            cells[x] = blk;
+    }
+    if (out_len)
+        *out_len = active;
+    return true;
+}
+
+static bool next_cp(const uint8_t **p, const uint8_t *end, uint32_t *out)
+{
+    int n = utf8_decode(*p, (size_t)(end - *p), out);
+    if (n <= 0)
+        return false;
+    *p += n;
+    return true;
 }
 
 static bool load_row(struct mc_term *t, uint64_t id, struct mc_cell *cells, bool *cont)
@@ -95,91 +289,99 @@ static bool load_row(struct mc_term *t, uint64_t id, struct mc_cell *cells, bool
         uint64_t row = id - t->history.next;
         if (row >= (unsigned)t->rows)
             return false;
-        *cont = vterm_state_get_lineinfo(t->state, (int)row)->continuation;
-        VTermColor raw_fg = {0}, raw_bg = {0};
-        uint8_t rgb_fg[3] = {0}, rgb_bg[3] = {0};
-        bool have_raw = false;
-        for (int x = 0; x < t->cols; x++) {
-            VTermScreenCell v = {0};
-            if (!vterm_screen_get_cell(t->screen, (VTermPos){(int)row, x}, &v))
-                return false;
-            if (!have_raw || !vterm_color_is_equal(&v.fg, &raw_fg)) {
-                raw_fg = v.fg;
-                VTermColor tmp = v.fg;
-                vterm_screen_convert_color_to_rgb(t->screen, &tmp);
-                rgb_fg[0] = tmp.rgb.red;
-                rgb_fg[1] = tmp.rgb.green;
-                rgb_fg[2] = tmp.rgb.blue;
-            }
-            if (!have_raw || !vterm_color_is_equal(&v.bg, &raw_bg)) {
-                raw_bg = v.bg;
-                VTermColor tmp = v.bg;
-                vterm_screen_convert_color_to_rgb(t->screen, &tmp);
-                rgb_bg[0] = tmp.rgb.red;
-                rgb_bg[1] = tmp.rgb.green;
-                rgb_bg[2] = tmp.rgb.blue;
-            }
-            have_raw = true;
-            struct mc_cell *out = cells + x;
-            *out = (struct mc_cell){
-                .width = v.chars[0] == UINT32_MAX ? 0 : (uint8_t)v.width,
-                .fg = {rgb_fg[0], rgb_fg[1], rgb_fg[2]},
-                .bg = {rgb_bg[0], rgb_bg[1], rgb_bg[2]},
-                .bold = (uint8_t)v.attrs.bold,
-                .italic = (uint8_t)v.attrs.italic,
-                .reverse = (uint8_t)v.attrs.reverse,
-                .underline = (uint8_t)v.attrs.underline,
-            };
-            if (out->width)
-                memcpy(out->chars, v.chars, sizeof out->chars);
-        }
-        return true;
+        return load_row_live(t, (int)row, cells, cont, t->cols, NULL);
     }
+
     const struct mc_line *line = mc_history_get(&t->history, id);
     if (!line)
         return false;
     *cont = line->continuation;
-    const unsigned char *p = (const unsigned char *)line->text;
-    const unsigned char *end = p + line->length, *meta = end + 1, *stop = meta + line->extra;
-    struct style s = {0};
-    for (int x = 0; x < t->cols; x++) {
-        struct mc_cell *c = cells + x;
-        *c = blank();
-        if (meta == stop)
-            continue;
-        unsigned info = *meta++;
-        if (info & STYLE) {
-            if ((size_t)(stop - meta) < sizeof s)
+    const uint8_t *p = (const uint8_t *)line->text;
+    const uint8_t *end = p + line->length;
+    struct mc_cell blk = blank();
+
+    if (!line->extra) {
+        int x = 0;
+        for (; x < t->cols && p < end; x++) {
+            uint32_t ch = 0;
+            if (!next_cp(&p, end, &ch))
                 return false;
-            memcpy(&s, meta, sizeof s);
-            meta += sizeof s;
+            cells[x] = blk;
+            cells[x].chars[0] = ch;
         }
-        c->width = info & GAP ? 0 : info & WIDE ? 2 : 1;
-        memcpy(c->fg, s.fg, 3);
-        memcpy(c->bg, s.bg, 3);
-        c->bold = s.attr & 1;
-        c->italic = s.attr & 2;
-        c->reverse = s.attr & 4;
-        c->underline = s.attr >> 3;
-        unsigned len = info & 31;
-        if (p == end)
-            continue;
-        if (len > (size_t)(end - p))
-            return false;
-        for (int k = 0; k < 6 && len; k++) {
-            utf8proc_int32_t ch;
-            int n = (int)utf8proc_iterate(p, len, &ch);
-            if (n <= 0 || ch < 0)
-                return false;
-            c->chars[k] = ch;
-            p += n;
-            len -= n;
-        }
-        if (len)
-            return false;
+        for (; x < t->cols; x++)
+            cells[x] = blk;
+        return true;
     }
+
+    const uint8_t *meta = end + 1;
+    const uint8_t *stop = meta + line->extra;
+    struct style s = DEF_STYLE;
+    int x = 0;
+    while (meta < stop && x < t->cols) {
+        uint8_t op = *meta++;
+        if (op < 0x80) {
+            int run = (int)op + 1;
+            while (run-- > 0 && x < t->cols) {
+                struct mc_cell *c = cells + x++;
+                memset(c->chars, 0, sizeof c->chars);
+                apply_style(c, &s, 1);
+                if (p < end && !next_cp(&p, end, &c->chars[0]))
+                    return false;
+            }
+        } else if (op == OP_GAP) {
+            struct mc_cell *c = cells + x++;
+            memset(c->chars, 0, sizeof c->chars);
+            apply_style(c, &s, 0);
+        } else if (op >= OP_WIDE && op <= OP_COMB2 + 6) {
+            uint8_t width = (op == OP_WIDE || op > OP_COMB1 + 6) ? 2 : 1;
+            int count = op == OP_WIDE ? 1 : (width == 2 ? op - OP_COMB2 : op - OP_COMB1);
+            struct mc_cell *c = cells + x++;
+            memset(c->chars, 0, sizeof c->chars);
+            apply_style(c, &s, width);
+            for (int k = 0; k < count && p < end; k++)
+                if (!next_cp(&p, end, &c->chars[k]))
+                    return false;
+        } else if (op == OP_RESET) {
+            s = DEF_STYLE;
+        } else if (op >= OP_DELTA + 1 && op <= OP_DELTA + 7) {
+            unsigned delta = op & 7u;
+            if (delta & 1) {
+                if ((size_t)(stop - meta) < 3)
+                    return false;
+                memcpy(s.fg, meta, 3);
+                meta += 3;
+            }
+            if (delta & 2) {
+                if ((size_t)(stop - meta) < 3)
+                    return false;
+                memcpy(s.bg, meta, 3);
+                meta += 3;
+            }
+            if (delta & 4) {
+                if (meta >= stop)
+                    return false;
+                s.attr = *meta++;
+            }
+        } else if (op == OP_FG_DEF) {
+            memcpy(s.fg, DEF_STYLE.fg, 3);
+        } else if (op == OP_BG_DEF) {
+            memcpy(s.bg, DEF_STYLE.bg, 3);
+        } else if (op >= OP_FG_ANSI) {
+            VTermColor c = {0};
+            vterm_state_get_palette_color(t->state, op & 15, &c);
+            uint8_t *dst_rgb = op < OP_BG_ANSI ? s.fg : s.bg;
+            dst_rgb[0] = c.rgb.red;
+            dst_rgb[1] = c.rgb.green;
+            dst_rgb[2] = c.rgb.blue;
+        } else {
+            return false;
+        }
+    }
+    for (; x < t->cols; x++)
+        cells[x] = blk;
     if (t->cols > 0 && cells[t->cols - 1].width == 2)
-        cells[t->cols - 1] = blank();
+        cells[t->cols - 1] = blk;
     return true;
 }
 
@@ -208,6 +410,35 @@ static bool safe(uint32_t ch)
            ch <= 0x10ffff && !(ch >= 0xd800 && ch <= 0xdfff);
 }
 
+static bool clip_append(struct mc_term *t, size_t *n, const void *src, size_t add)
+{
+    if (add > MC_CLIPBOARD - *n)
+        return false;
+    size_t need = *n + add + 1;
+    if (need > t->clip_cap) {
+        size_t cap = t->clip_cap ? t->clip_cap * 2 : 256;
+        while (cap < need)
+            cap *= 2;
+        if (cap > MC_CLIPBOARD + 1)
+            cap = MC_CLIPBOARD + 1;
+        char *nb = malloc(cap);
+        if (!nb)
+            return false;
+        if (t->clip) {
+            if (*n)
+                memcpy(nb, t->clip, *n);
+            explicit_bzero(t->clip, t->clip_cap);
+            free(t->clip);
+        }
+        t->clip = nb;
+        t->clip_cap = cap;
+    }
+    memcpy(t->clip + *n, src, add);
+    *n += add;
+    t->clip[*n] = '\0';
+    return true;
+}
+
 static bool copy_selection(struct mc_term *t)
 {
     struct mc_cell cells[MAX_COLS];
@@ -220,9 +451,9 @@ static bool copy_selection(struct mc_term *t)
         if (!load_row(t, row, cells, &cont))
             return false;
         if (row > a.row && !cont) {
-            if (n == MC_CLIPBOARD)
+            char nl = '\n';
+            if (!clip_append(t, &n, &nl, 1))
                 return false;
-            t->clip[n++] = '\n';
             t->multi = true;
         }
         int start = row == a.row ? a.col : 0;
@@ -241,11 +472,9 @@ static bool copy_selection(struct mc_term *t)
                 if (!safe(c->chars[i]))
                     continue;
                 uint8_t buf[4];
-                size_t count = (size_t)utf8proc_encode_char(c->chars[i], buf);
-                if (count > MC_CLIPBOARD - n)
+                size_t count = utf8_encode(c->chars[i], buf);
+                if (!clip_append(t, &n, buf, count))
                     return false;
-                memcpy(t->clip + n, buf, count);
-                n += count;
             }
         }
     }
@@ -255,16 +484,18 @@ static bool copy_selection(struct mc_term *t)
 
 static void paste(struct mc_term *t)
 {
+    if (!t->clip || !t->clip_len)
+        return;
     vterm_keyboard_start_paste(t->vt);
     if (!t->failed && !t->sink(t->context, t->clip, t->clip_len))
         t->failed = true;
     vterm_keyboard_end_paste(t->vt);
 }
 
-void mc_term_shortcuts(struct mc_term *t, char copy, char paste)
+void mc_term_shortcuts(struct mc_term *t, char copy, char paste_ch)
 {
     t->copy_key = copy;
-    t->paste_key = paste;
+    t->paste_key = paste_ch;
 }
 
 static bool clipboard_key(const struct mc_term *t, unsigned mods, uint32_t sym)
@@ -313,7 +544,8 @@ bool mc_view_key(struct mc_term *t, const struct mc_key *key)
                 struct mc_point a, b;
                 ordered(t, &a, &b);
                 t->clip_len = 0;
-                explicit_bzero(t->clip, sizeof t->clip);
+                if (t->clip)
+                    explicit_bzero(t->clip, t->clip_cap);
                 t->too_long = a.row >= h->first && !copy_selection(t);
                 t->selecting = t->dragging = false;
             }
@@ -445,32 +677,35 @@ bool mc_term_limits(struct mc_term *t, size_t lines, size_t bytes)
 static void banner(struct mc_term *t, struct mc_cell *dest)
 {
     char buffer[MC_MAX_QUERY + 128];
-    char copy[32];
-    snprintf(copy, sizeof copy, "Ctrl+Shift+%c copy", t->copy_key - 'a' + 'A');
-    if (t->confirm)
-        snprintf(buffer, sizeof buffer, " Paste multiple lines? Enter confirms, Esc cancels ");
-    else if (t->searching)
+    const char *msg = buffer;
+    if (t->confirm) {
+        msg = " Paste multiple lines? Enter confirms, Esc cancels ";
+    } else if (t->searching) {
         snprintf(buffer, sizeof buffer, " /%s%s", t->query, t->search_miss ? " (no match)" : "");
-    else if (t->too_long && top(t) == t->history.next)
-        snprintf(buffer, sizeof buffer, " Copy exceeds 64 KiB clipboard limit ");
-    else
-        snprintf(buffer, sizeof buffer, " %s%llu rows back  %s  %s",
+    } else if (t->too_long && top(t) == t->history.next) {
+        msg = " Copy exceeds 64 KiB clipboard limit ";
+    } else {
+        char copy[] = "Ctrl+Shift+C copy";
+        copy[11] = (char)(t->copy_key - 'a' + 'A');
+        snprintf(buffer, sizeof buffer, " %s%llu rows back  %s  Esc live",
                  t->history.clipped ? "Earlier rows evicted | " : "",
                  (unsigned long long)(t->history.next - t->history.top),
                  t->selecting  ? copy
                  : t->too_long ? "Copy exceeds limit"
-                               : "/ search   Space select",
-                 "Esc live");
-    const unsigned char *p = (const unsigned char *)buffer;
+                               : "/ search   Space select");
+    }
+    const uint8_t *p = (const uint8_t *)msg;
+    size_t rem = strlen(msg);
     for (int x = 0; x < t->cols; x++) {
         struct mc_cell c = blank();
         c.reverse = 1;
-        if (*p) {
-            int32_t ch;
-            int n = (int)utf8proc_iterate(p, -1, &ch);
+        if (rem) {
+            uint32_t ch = 0;
+            int n = utf8_decode(p, rem, &ch);
             if (n <= 0)
                 break;
             p += n;
+            rem -= (size_t)n;
             c.chars[0] = safe(ch) ? ch : '?';
         }
         dest[x] = c;
@@ -479,7 +714,8 @@ static void banner(struct mc_term *t, struct mc_cell *dest)
 
 bool mc_term_frame(struct mc_term *t, struct mc_frame *frame)
 {
-    if (t->rows != frame->rows || t->cols != frame->cols || !frame->cells) {
+    bool realloced = (t->rows != frame->rows || t->cols != frame->cols || !frame->cells);
+    if (realloced) {
         struct mc_cell *cells = calloc((size_t)t->rows * t->cols, sizeof *cells);
         if (!cells)
             return false;
@@ -493,19 +729,33 @@ bool mc_term_frame(struct mc_term *t, struct mc_frame *frame)
     if (a.row < t->history.first)
         t->selecting = t->dragging = false;
     bool overlay = base != t->history.next || t->confirm || t->searching || t->too_long;
+    bool same_buf = !realloced && frame->cells == t->last_frame_cells;
     bool full = t->dirty_all || overlay || t->last_overlay || t->selecting || t->last_selecting ||
-                base != t->last_base || frame->cells != t->last_frame_cells;
+                base != t->last_base || !same_buf;
+    bool live_plain = (base == t->history.next) && !t->selecting;
+    bool fast_live = live_plain && !full;
     for (int y = 0; y < t->rows; y++) {
         if (!full && !(t->dirty_rows[y >> 6] & ((uint64_t)1u << (y & 63))))
             continue;
         struct mc_cell *line = frame->cells + y * t->cols;
         if (y == t->rows - 1 && overlay) {
             banner(t, line);
+            t->frame_row_len[y] = (uint16_t)t->cols;
             continue;
         }
         bool cont;
-        if (!load_row(t, base + y, line, &cont))
-            return false;
+        if (base + (uint64_t)y >= t->history.next) {
+            int prev_len = fast_live ? t->frame_row_len[y] : t->cols;
+            int new_len = t->cols;
+            if (!load_row_live(t, (int)(base + (uint64_t)y - t->history.next), line, &cont,
+                               prev_len, &new_len))
+                return false;
+            t->frame_row_len[y] = t->selecting ? (uint16_t)t->cols : (uint16_t)new_len;
+        } else {
+            if (!load_row(t, base + y, line, &cont))
+                return false;
+            t->frame_row_len[y] = (uint16_t)t->cols;
+        }
         if (t->selecting && base + y >= a.row && base + y <= b.row)
             for (int x = 0; x < t->cols; x++) {
                 struct mc_point point = {base + y, x};

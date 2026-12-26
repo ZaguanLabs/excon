@@ -1,0 +1,19 @@
+case $- in *i*) ;; *) return ;; esac
+export PS1='Excon> '
+test "$EXCON" = 1 || exit 1
+test "$TERM" = excon || exit 1
+tty | grep -q '^/dev/pts/' || exit 1
+stty size >/run/result/size
+p() {
+    infocmp "$TERM" >/dev/null || exit 1
+    if [ -f /run/result/ssh ]; then
+        ssh -tt -F /dev/null -i /run/guest -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=/run/known_hosts 127.0.0.1 /bin/reader 2>/run/result/log-ssh
+    else
+        /bin/reader
+    fi
+}
+l() { seq 1 500 | less; touch /run/result/less; }
+v() { vim -Nu NONE -i NONE -n; touch /run/result/vim; }
+j() { sleep 120; touch /run/result/job; }
+touch /run/result/shell

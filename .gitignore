@@ -1,0 +1,14 @@
+# Bit Lantern local data
+.bitlantern/
+
+# Out-of-tree Meson builds and pinned subproject cache
+/build*/
+/subprojects/packagecache/
+/subprojects/libvterm-*/
+/subprojects/.wraplock
+
+# Python test helpers
+__pycache__/
+
+# Local scratch notes
+/console-notes.md

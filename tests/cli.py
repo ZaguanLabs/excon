@@ -1,0 +1,149 @@
+"""Verify excon CLI guards, config validation, and opt-in tty2 login hooks."""
+
+import os
+from pathlib import Path
+import pty
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def run_cli(binary, args, env=None, stdin=subprocess.DEVNULL):
+    base = dict(os.environ, XDG_SESSION_ID="fake", XDG_SEAT="seat0",
+                XDG_SESSION_TYPE="tty", LIBSEAT_BACKEND="seatd")
+    if env:
+        base.update(env)
+    return subprocess.run([binary, *args], env=base, stdin=stdin,
+                          capture_output=True, timeout=5, text=True)
+
+
+def test_excon_cli(binary, terminfo_dir):
+    r = run_cli(binary, ["--version"])
+    if r.returncode != 0 or not r.stdout.startswith("Excon "):
+        raise RuntimeError(r)
+
+    r = run_cli(binary, ["--help"])
+    if r.returncode != 0 or "Usage: excon" not in r.stdout:
+        raise RuntimeError(r)
+
+    r = run_cli(binary, ["--unknown-flag"])
+    if r.returncode != 2 or "Usage: excon" not in r.stdout:
+        raise RuntimeError(r)
+
+    with tempfile.TemporaryDirectory(prefix="mc-cli-") as tmp:
+        xdg = Path(tmp) / "xdg"
+        (xdg / "excon").mkdir(parents=True)
+
+        # Valid --check --defaults over non-VT refuses cleanly and reports diagnostics.
+        r = run_cli(binary, ["--check", "--defaults"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Terminfo OK" not in r.stdout or "Active local VT no" not in r.stdout:
+            raise RuntimeError(r)
+
+        # Invalid configuration is rejected before seat checks.
+        (xdg / "excon/config").write_text("bogus_key=1\n")
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Invalid configuration on line 1" not in r.stderr:
+            raise RuntimeError(r)
+
+        # Valid configuration file is parsed and reported.
+        (xdg / "excon/config").write_text(
+            "# comment\nbackend=text\nlayout=no\nvariant=nodeadkeys\nfont_size=16\n"
+        )
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Config file OK" not in r.stdout or "Layout no/nodeadkeys OK" not in r.stdout:
+            raise RuntimeError(r)
+
+        # Synthetic PTY and nested EXCON=1 are refused.
+        master, slave = pty.openpty()
+        try:
+            r = run_cli(binary, ["--check", "--defaults"],
+                        env={"TERMINFO": terminfo_dir, "EXCON": "1"}, stdin=slave)
+            if r.returncode != 1 or "foreground VT login required" not in r.stderr:
+                raise RuntimeError(r)
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
+def make_exec(path, body):
+    path.write_text("#!/bin/sh\n" + body + "\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def test_hook(shell_cmd, hook_path):
+    with tempfile.TemporaryDirectory(prefix="mc-hook-") as tmp:
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        log = Path(tmp) / "calls"
+
+        def run_case(tty_out, mc_exit, extra_env, interactive=True, have_mc=True, source_twice=False):
+            if log.exists():
+                log.unlink()
+            make_exec(bin_dir / "tty", f"printf '%s\\n' '{tty_out}'")
+            mc_bin = bin_dir / "excon"
+            if have_mc:
+                make_exec(mc_bin, f"echo called >> '{log}'\nexit {mc_exit}")
+            elif mc_bin.exists():
+                mc_bin.unlink()
+            env = {
+                "PATH": f"{bin_dir}:/usr/bin:/bin",
+                "HOME": tmp,
+            }
+            env.update(extra_env)
+            script = f". '{hook_path}'"
+            if source_twice:
+                script += f"; . '{hook_path}'"
+            script += "; echo FALLBACK_OK"
+            flags = ["-i", "-c"] if interactive else ["-c"]
+            res = subprocess.run([shell_cmd, *flags, script], env=env,
+                                 capture_output=True, timeout=5, text=True)
+            calls = len(log.read_text().splitlines()) if log.exists() else 0
+            return res, calls
+
+        # 1. Exact tty2 interactive local login runs excon once.
+        res, calls = run_case("/dev/tty2", 0, {})
+        if res.returncode != 0 or calls != 1 or "FALLBACK_OK" not in res.stdout:
+            raise RuntimeError((shell_cmd, "tty2 ok", res, calls))
+
+        # 2. Startup failure falls back to original shell with no restart loop.
+        res, calls = run_case("/dev/tty2", 1, {}, source_twice=True)
+        if res.returncode != 0 or calls != 1 or "FALLBACK_OK" not in res.stdout:
+            raise RuntimeError((shell_cmd, "tty2 fallback", res, calls))
+
+        # 3. tty1 (rescue console) must NEVER invoke excon.
+        res, calls = run_case("/dev/tty1", 0, {})
+        if res.returncode != 0 or calls != 0:
+            raise RuntimeError((shell_cmd, "tty1 skip", res, calls))
+
+        # 4. SSH, nested EXCON, TMUX, non-interactive, and missing binary skip cleanly.
+        for label, kwargs in [
+            ("ssh", {"extra_env": {"SSH_TTY": "/dev/pts/0"}}),
+            ("ssh_conn", {"extra_env": {"SSH_CONNECTION": "1 2 3 4"}}),
+            ("nested", {"extra_env": {"EXCON": "1"}}),
+            ("tmux", {"extra_env": {"TMUX": "/tmp/tmux,1,0"}}),
+            ("non_interactive", {"extra_env": {}, "interactive": False}),
+            ("missing_bin", {"extra_env": {}, "have_mc": False}),
+        ]:
+            res, calls = run_case("/dev/tty2", 0, **kwargs)
+            if res.returncode != 0 or calls != 0 or "FALLBACK_OK" not in res.stdout:
+                raise RuntimeError((shell_cmd, label, res, calls))
+
+
+def main():
+    binary = sys.argv[1]
+    terminfo_dir = sys.argv[2]
+    data_dir = Path(sys.argv[3])
+    test_excon_cli(binary, terminfo_dir)
+    test_hook("bash", data_dir / "tty2-login-hook.sh")
+    zsh = shutil.which("zsh")
+    if zsh:
+        test_hook(zsh, data_dir / "tty2-login-hook.zsh")
+
+
+if __name__ == "__main__":
+    main()

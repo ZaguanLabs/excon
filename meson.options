@@ -1,0 +1,2 @@
+option('fuzz', type: 'boolean', value: false, description: 'Build the Clang libFuzzer replay target')
+option('display', type: 'feature', value: 'auto', description: 'Build the local VT display test')

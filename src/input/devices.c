@@ -1,0 +1,185 @@
+#include "devices.h"
+#include <linux/input-event-codes.h>
+#include <linux/input.h>
+#include <math.h>
+#include <sys/ioctl.h>
+
+_Static_assert((int)MC_PANEL_DEVICES == (int)MC_INPUT_SLOTS, "input slot counts must match");
+
+static bool is_fn_key(unsigned code)
+{
+    return (code >= KEY_F1 && code <= KEY_F10) || code == KEY_F11 || code == KEY_F12;
+}
+
+/* Query live physical modifier state across open keyboards so Ctrl+Alt+Fx
+ * works immediately after a VT switch even when libinput never saw the
+ * original Ctrl/Alt press (without injecting synthetic keys into xkb_state). */
+static unsigned live_evdev_mods(const struct mc_devices *d)
+{
+    unsigned mods = 0;
+    for (unsigned slot = 0; slot < MC_PANEL_DEVICES; slot++) {
+        int fd = d->panel.devices[slot].fd;
+        if (fd < 0 || !d->panel.is_keyboard[slot])
+            continue;
+        uint8_t bits[(KEY_CNT + 7) / 8] = {0};
+        if (ioctl(fd, EVIOCGKEY(sizeof bits), bits) < 0)
+            continue;
+        if ((bits[KEY_LEFTCTRL / 8] & (1u << (KEY_LEFTCTRL % 8))) ||
+            (bits[KEY_RIGHTCTRL / 8] & (1u << (KEY_RIGHTCTRL % 8))))
+            mods |= MC_CTRL;
+        if ((bits[KEY_LEFTALT / 8] & (1u << (KEY_LEFTALT % 8))) ||
+            (bits[KEY_RIGHTALT / 8] & (1u << (KEY_RIGHTALT % 8))))
+            mods |= MC_ALT;
+        if ((bits[KEY_LEFTSHIFT / 8] & (1u << (KEY_LEFTSHIFT % 8))) ||
+            (bits[KEY_RIGHTSHIFT / 8] & (1u << (KEY_RIGHTSHIFT % 8))))
+            mods |= MC_SHIFT;
+        if ((bits[KEY_LEFTMETA / 8] & (1u << (KEY_LEFTMETA % 8))) ||
+            (bits[KEY_RIGHTMETA / 8] & (1u << (KEY_RIGHTMETA % 8))))
+            mods |= MC_SUPER;
+    }
+    return mods;
+}
+
+static bool key(struct mc_devices *d, struct libinput_event *e, int64_t now, int delay)
+{
+    struct libinput_event_keyboard *k = libinput_event_get_keyboard_event(e);
+    struct mc_device *device = libinput_device_get_user_data(libinput_event_get_device(e));
+    if (!device || device < d->panel.devices || device >= d->panel.devices + MC_PANEL_DEVICES)
+        return false;
+    unsigned slot = (unsigned)(device - d->panel.devices);
+    unsigned code = libinput_event_keyboard_get_key(k);
+    bool down = libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_PRESSED;
+    d->pointer = false;
+    if (down && is_fn_key(code) && live_evdev_mods(d) == (MC_CTRL | MC_ALT)) {
+        d->repeat = 0;
+        return mc_input_vt_switch(d->input, slot, code);
+    }
+    if (down && mc_input_repeats(d->input, code)) {
+        d->slot = slot;
+        d->code = code;
+        d->repeat = now + delay;
+    }
+    if (!down && slot == d->slot && code == d->code)
+        d->repeat = 0;
+    return mc_input_event(d->input, slot, code, down ? MC_PRESS : MC_RELEASE);
+}
+
+static double bounded(double x, int max)
+{
+    if (!isfinite(x) || x < 0)
+        return 0;
+    return x >= max ? max - 1 : x;
+}
+
+static void pointer(struct mc_devices *d, struct mc_term *t, struct libinput_event *e, int rows,
+                    int cols)
+{
+    struct libinput_event_pointer *p = libinput_event_get_pointer_event(e);
+    unsigned mods = mc_input_mods(d->input);
+    d->pointer = true;
+    switch (libinput_event_get_type(e)) {
+    case LIBINPUT_EVENT_POINTER_MOTION: {
+        double cw = d->cell_w > 0 ? d->cell_w : 9.0;
+        double ch = d->cell_h > 0 ? d->cell_h : 18.0;
+        double dx = libinput_event_pointer_get_dx(p);
+        double dy = libinput_event_pointer_get_dy(p);
+        if (!isfinite(dx) || !isfinite(dy))
+            break;
+        d->x = bounded(d->x + dx / cw, cols);
+        d->y = bounded(d->y + dy / ch, rows);
+        mc_term_pointer(t, (int)d->y, (int)d->x, 0, false, mods);
+        break;
+    }
+    case LIBINPUT_EVENT_POINTER_BUTTON: {
+        unsigned code = libinput_event_pointer_get_button(p);
+        int button = code == BTN_LEFT ? 1 : code == BTN_MIDDLE ? 2 : code == BTN_RIGHT ? 3 : 0;
+        if (button)
+            mc_term_pointer(
+                t, (int)d->y, (int)d->x, button,
+                libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED, mods);
+        break;
+    }
+    default: {
+        enum libinput_pointer_axis axis = LIBINPUT_POINTER_AXIS_SCROLL_VERTICAL;
+        if (!libinput_event_pointer_has_axis(p, axis))
+            break;
+        double delta = libinput_event_get_type(e) == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL
+                           ? libinput_event_pointer_get_scroll_value_v120(p, axis) / 120.0
+                           : libinput_event_pointer_get_scroll_value(p, axis) / 12.0;
+        if (!isfinite(delta))
+            break;
+        if (!isfinite(d->scroll))
+            d->scroll = 0;
+        d->scroll += delta;
+        if (d->scroll > 16.0)
+            d->scroll = 16.0;
+        else if (d->scroll < -16.0)
+            d->scroll = -16.0;
+        for (int i = 0; i < 16 && (d->scroll >= 1 || d->scroll <= -1); i++) {
+            int button = d->scroll > 0 ? 5 : 4;
+            d->scroll += button == 4 ? 1 : -1;
+            mc_term_pointer(t, (int)d->y, (int)d->x, button, true, mods);
+            mc_term_pointer(t, (int)d->y, (int)d->x, button, false, mods);
+        }
+    }
+    }
+}
+
+bool mc_devices_read(struct mc_devices *d, struct mc_term *t, const struct mc_config *cfg, int rows,
+                     int cols, int64_t now)
+{
+    struct libinput *in = d->panel.input;
+    if (libinput_dispatch(in) < 0)
+        return false;
+    struct libinput_event *e;
+    while ((e = libinput_get_event(in))) {
+        bool ok = true;
+        switch (libinput_event_get_type(e)) {
+        case LIBINPUT_EVENT_KEYBOARD_KEY:
+            ok = key(d, e, now, cfg->delay);
+            break;
+        case LIBINPUT_EVENT_POINTER_MOTION:
+        case LIBINPUT_EVENT_POINTER_BUTTON:
+        case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+        case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+        case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
+            pointer(d, t, e, rows, cols);
+            break;
+        default:
+            break;
+        }
+        libinput_event_destroy(e);
+        if (!ok)
+            return false;
+    }
+    return !d->panel.error;
+}
+
+void mc_devices_sync(struct mc_devices *d)
+{
+    if (!d || !d->input)
+        return;
+    bool caps = false, num = false;
+    for (unsigned slot = 0; slot < MC_PANEL_DEVICES; slot++) {
+        int fd = d->panel.devices[slot].fd;
+        if (fd < 0 || !d->panel.is_keyboard[slot])
+            continue;
+        uint8_t ledbits[(LED_CNT + 7) / 8] = {0};
+        if (ioctl(fd, EVIOCGLED(sizeof ledbits), ledbits) >= 0) {
+            if (ledbits[LED_CAPSL / 8] & (1u << (LED_CAPSL % 8)))
+                caps = true;
+            if (ledbits[LED_NUML / 8] & (1u << (LED_NUML % 8)))
+                num = true;
+        }
+    }
+    mc_input_sync_locks(d->input, caps, num);
+}
+
+bool mc_devices_stop(struct mc_devices *d)
+{
+    d->repeat = 0;
+    d->scroll = 0;
+    d->pointer = false;
+    bool ok = mc_panel_stop(&d->panel);
+    return (!d->input || mc_input_reset(d->input)) && ok;
+}

@@ -1,0 +1,102 @@
+%global vterm_version 0.3.3
+
+Name:           excon
+Version:        1.0.0
+Release:        %mkrel 0.rc1.4
+Summary:        Unprivileged full-screen Linux virtual terminal emulator
+Group:          Terminals
+License:        MIT
+URL:            https://github.com/ZaguanLabs/excon
+Source0:        %{name}-%{version}.tar.gz
+Source1:        https://www.leonerd.org.uk/code/libvterm/libvterm-%{vterm_version}.tar.gz
+
+BuildRequires:  gcc
+BuildRequires:  meson >= 1.3.0
+BuildRequires:  ninja
+BuildRequires:  patch
+BuildRequires:  ncurses
+BuildRequires:  python3
+BuildRequires:  pkgconfig(fontconfig)
+BuildRequires:  pkgconfig(freetype2)
+BuildRequires:  pkgconfig(harfbuzz)
+BuildRequires:  pkgconfig(libcap)
+BuildRequires:  pkgconfig(libdrm) >= 2.4.110
+BuildRequires:  pkgconfig(libinput)
+BuildRequires:  pkgconfig(libseat)
+BuildRequires:  pkgconfig(libsystemd)
+BuildRequires:  pkgconfig(libudev)
+BuildRequires:  pkgconfig(libutf8proc)
+BuildRequires:  pkgconfig(ncursesw)
+BuildRequires:  pkgconfig(xkbcommon) >= 1.0
+BuildRequires:  pkgconfig(zlib)
+BuildRequires:  x11-data-xkbdata
+
+Requires:       %{name}-terminfo >= %{version}
+Requires:       x11-data-xkbdata
+
+%description
+Excon is an unprivileged C17 full-screen terminal emulator for local Linux
+virtual terminals without X11 or Wayland. It supports DRM/KMS software
+rendering with scalable fonts, automatic EFI text-VT fallback, Kitty keyboard
+protocol negotiation, bounded searchable scrollback, local selection/clipboard,
+and logind-mediated VT switching without changing default login services.
+
+%package terminfo
+Summary:        Terminfo description for the Excon Linux console
+Group:          Terminals
+BuildArch:      noarch
+
+%description terminfo
+Compiled terminfo entry and source description for Excon. Install this
+lightweight package on remote SSH hosts so applications recognize
+TERM=excon without pulling in local display or input dependencies.
+
+%prep
+%autosetup -n %{name}-%{version}
+mkdir -p subprojects/packagecache
+cp -p %{SOURCE1} subprojects/packagecache/libvterm-%{vterm_version}.tar.gz
+
+%build
+%meson -Ddisplay=enabled -Dfuzz=false
+%meson_build
+
+%check
+%meson_test
+
+%install
+%meson_install
+
+%files
+%license LICENSE packaging/libvterm-LICENSE
+%doc README.md docs/troubleshooting.md
+%{_bindir}/excon
+%{_bindir}/excon-probe
+%{_mandir}/man1/excon.1*
+%{_mandir}/man1/excon-probe.1*
+%{_mandir}/man5/excon.5*
+%{_datadir}/excon/excon.conf.example
+%{_datadir}/excon/tty2-login-hook.sh
+%{_datadir}/excon/tty2-login-hook.zsh
+
+%files terminfo
+%dir %{_datadir}/excon
+%{_datadir}/excon/excon.ti
+%{_datadir}/terminfo/e/excon
+
+%changelog
+* Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.4
+- Add HarfBuzz OpenType ligature shaping (calt/liga/clig) with ligature-safe incremental blits
+- Load matching Bold/Italic/BoldItalic faces automatically via Fontconfig when available
+
+* Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.3
+- Sync physically held modifiers and lock LEDs via EVIOCGKEY/EVIOCGLED on VT acquire
+- Add row-level libvterm damage tracking, aligned full-pitch VRAM blits, and flash-free font zoom
+- Add refresh=current|max config option and --profile timing diagnostics
+
+* Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.2
+- Eliminate DRM dumb-buffer VRAM read stalls via cached-RAM row-band rendering
+- Remove artificial 12 ms DRM frame throttle and expand glyph cache to 4096
+- Add PSF1/PSF2 (.psf/.psfu/.psfu.gz) console bitmap font support with FreeType fallback
+
+* Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.1
+- Initial Mageia 10 release candidate packaging for excon and excon-terminfo

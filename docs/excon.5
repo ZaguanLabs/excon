@@ -1,0 +1,142 @@
+.TH EXCON 5 "December 2026" "Excon 1.0.0" "File Formats"
+.SH NAME
+excon \- configuration file for excon
+.SH SYNOPSIS
+.I $XDG_CONFIG_HOME/excon/config
+.br
+.I ~/.config/excon/config
+.SH DESCRIPTION
+.B excon
+uses built-in defaults and reads an optional plain-text configuration file of
+.IB key = value
+lines (at most 8192 bytes, regular file only, symlinks refused).
+Empty lines and lines starting with
+.B #
+are ignored.
+Unknown keys or out-of-range values are rejected before taking session control.
+Validate changes safely with
+.BR "excon \-\-check" .
+.SH KEYS
+.TP
+.B backend=\fRauto|drm|text\fP
+Display backend selection.
+Default:
+.BR auto
+(uses DRM/KMS when one active connected DRM output is detected, otherwise uses
+the EFI-compatible text VT backend).
+.TP
+.B refresh=\fRcurrent|max\fP
+DRM refresh-rate selection at the panel's current resolution.
+.B current
+(default) keeps the active console refresh rate for flicker-free VT switching;
+.B max
+selects the highest refresh rate supported by the connector at the same
+resolution (restoring the previous mode on VT switch and exit).
+.TP
+.B layout=\fIname\fP
+XKB keyboard layout name using only lowercase ASCII letters, digits,
+.BR _ ,
+and
+.B \-
+(for example
+.B us
+or
+.BR no ).
+Default: detected from
+.I /etc/vconsole.conf
+.RB ( XKBLAYOUT " or " KEYMAP ),
+falling back to
+.BR us .
+.TP
+.B variant=\fIname\fP
+Optional XKB keyboard layout variant using only lowercase ASCII letters, digits,
+.BR _ ,
+and
+.B \-
+(for example
+.BR nodeadkeys ).
+Default: detected from
+.I /etc/vconsole.conf
+.RB ( XKBVARIANT )
+or empty.
+.TP
+.B font=\fIfamily|consolefont|path\fP
+DRM backend font selection.
+Accepts a Fontconfig monospace family name (default:
+.BR monospace ),
+a Linux console bitmap font name in
+.I /usr/lib/kbd/consolefonts
+or
+.I /usr/share/kbd/consolefonts
+(for example
+.BR sun12x22
+or
+.BR sun12x22.psfu.gz ),
+or an absolute path to a PSF1/PSF2
+.RB ( .psf ,
+.BR .psfu ,
+.BR .psf.gz ,
+.BR .psfu.gz )
+font file.
+Unicode glyphs absent from a PSF bitmap font automatically fall back to
+Fontconfig/FreeType.
+.TP
+.B font_size=\fI8..48\fP
+Initial DRM font pixel size (for PSF bitmap fonts, selects integer scale 1x..3x
+when set to a multiple of the bitmap height; default 1x).
+Default:
+.BR 18 .
+.TP
+.B history_lines=\fI1..10000\fP
+Maximum number of primary scrollback rows retained.
+Default:
+.BR 10000 .
+.TP
+.B history_mib=\fI1..16\fP
+Maximum memory budget in MiB for the primary scrollback ring including index
+and style metadata.
+Default:
+.BR 16 .
+.TP
+.B repeat_delay_ms=\fI150..2000\fP
+Delay in milliseconds before a held key starts repeating.
+Default:
+.BR 400 .
+.TP
+.B repeat_hz=\fI1..60\fP
+Repeat rate in events per second.
+Default:
+.BR 28 .
+.TP
+.B copy_key=\fIa..z\fP
+Lowercase letter used with
+.B Ctrl+Shift
+to copy the current selection.
+Must differ from
+.BR paste_key .
+Default:
+.BR c .
+.TP
+.B paste_key=\fIa..z\fP
+Lowercase letter used with
+.B Ctrl+Shift
+to paste from the session-local clipboard.
+Must differ from
+.BR copy_key .
+Default:
+.BR v .
+.SH EXAMPLE
+.EX
+backend=auto
+layout=no
+font=DejaVu Sans Mono
+font_size=18
+history_lines=10000
+history_mib=16
+repeat_delay_ms=400
+repeat_hz=28
+copy_key=c
+paste_key=v
+.EE
+.SH SEE ALSO
+.BR excon (1)

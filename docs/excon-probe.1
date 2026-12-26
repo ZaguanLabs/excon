@@ -1,0 +1,24 @@
+.TH EXCON-PROBE 1 "December 2026" "Excon 1.0.0" "User Commands"
+.SH NAME
+excon-probe \- inspect local or remote terminfo capability declarations
+.SH SYNOPSIS
+.B excon-probe
+.SH DESCRIPTION
+.B excon-probe
+prints non-sensitive baseline facts about the current environment: kernel
+version, whether
+.B SSH_TTY
+is present, terminal grid size, and a capability comparison table for the
+current
+.BR TERM ,
+.BR linux ,
+and
+.B xterm-kitty
+terminfo entries (colour count, alternate screen, and shifted horizontal arrow
+declarations).
+.PP
+It never emits terminal queries or reads keystrokes, making it safe to run both
+locally and over SSH.
+.SH SEE ALSO
+.BR excon (1),
+.BR infocmp (1)

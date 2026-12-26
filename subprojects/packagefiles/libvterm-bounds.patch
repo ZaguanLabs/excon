@@ -1,0 +1,666 @@
+diff -ruN a/libvterm-0.3.3/src/encoding.c b/libvterm-0.3.3/src/encoding.c
+--- a/src/encoding.c	2023-08-03 20:43:52.000000000 +0200
++++ b/src/encoding.c	2026-12-26 15:15:34.241318564 +0100
+@@ -46,8 +46,12 @@
+       return;
+ 
+     else if(c >= 0x20 && c < 0x7f) {
+-      if(data->bytes_remaining)
++      if(data->bytes_remaining) {
+         cp[(*cpi)++] = UNICODE_INVALID;
++        data->bytes_remaining = 0;
++        if(*cpi >= cplen)
++          return;
++      }
+ 
+       cp[(*cpi)++] = c;
+ #ifdef DEBUG_PRINT_UTF8
+@@ -92,7 +96,8 @@
+           break;
+         }
+         // Now look for plain invalid ones
+-        if((data->this_cp >= 0xD800 && data->this_cp <= 0xDFFF) ||
++        if(data->this_cp > 0x10FFFF ||
++           (data->this_cp >= 0xD800 && data->this_cp <= 0xDFFF) ||
+            data->this_cp == 0xFFFE ||
+            data->this_cp == 0xFFFF)
+           data->this_cp = UNICODE_INVALID;
+@@ -149,6 +154,7 @@
+     }
+ 
+     else {
++      data->bytes_remaining = 0;
+       cp[(*cpi)++] = UNICODE_INVALID;
+     }
+   }
+diff -ruN a/libvterm-0.3.3/src/parser.c b/libvterm-0.3.3/src/parser.c
+--- a/src/parser.c	2023-08-03 20:43:52.000000000 +0200
++++ b/src/parser.c	2026-12-26 15:15:34.241369084 +0100
+@@ -142,7 +142,7 @@
+ 
+     if(c == 0x00 || c == 0x7f) { // NUL, DEL
+       if(IS_STRING_STATE()) {
+-        string_fragment(vt, string_start, bytes + pos - string_start, false);
++        string_fragment(vt, string_start, (string_start ? (size_t)(bytes + pos - string_start) : 0), false);
+         string_start = bytes + pos + 1;
+       }
+       if(vt->parser.emit_nul)
+@@ -172,7 +172,7 @@
+         continue; // All other C0s permitted in SOS
+ 
+       if(IS_STRING_STATE())
+-        string_fragment(vt, string_start, bytes + pos - string_start, false);
++        string_fragment(vt, string_start, (string_start ? (size_t)(bytes + pos - string_start) : 0), false);
+       do_control(vt, c);
+       if(IS_STRING_STATE())
+         string_start = bytes + pos + 1;
+@@ -180,7 +180,7 @@
+     }
+     // else fallthrough
+ 
+-    size_t string_len = bytes + pos - string_start;
++    size_t string_len = (string_start ? (size_t)(bytes + pos - string_start) : 0);
+ 
+     if(vt->parser.in_esc) {
+       // Hoist an ESC letter into a C1 if we're not in a string mode
+@@ -212,6 +212,7 @@
+       /* else fallthrough */
+       vt->parser.v.csi.leader[vt->parser.v.csi.leaderlen] = 0;
+ 
++      vt->parser.v.csi.discard = false;
+       vt->parser.v.csi.argi = 0;
+       vt->parser.v.csi.args[0] = CSI_ARG_MISSING;
+       vt->parser.state = CSI_ARGS;
+@@ -222,6 +223,10 @@
+       if(c >= '0' && c <= '9') {
+         if(vt->parser.v.csi.args[vt->parser.v.csi.argi] == CSI_ARG_MISSING)
+           vt->parser.v.csi.args[vt->parser.v.csi.argi] = 0;
++        if(vt->parser.v.csi.args[vt->parser.v.csi.argi] > 99999) {
++          vt->parser.v.csi.discard = true;
++          break;
++        }
+         vt->parser.v.csi.args[vt->parser.v.csi.argi] *= 10;
+         vt->parser.v.csi.args[vt->parser.v.csi.argi] += c - '0';
+         break;
+@@ -231,6 +236,10 @@
+         c = ';';
+       }
+       if(c == ';') {
++        if(vt->parser.v.csi.argi >= CSI_ARGS_MAX - 1) {
++          vt->parser.v.csi.discard = true;
++          break;
++        }
+         vt->parser.v.csi.argi++;
+         vt->parser.v.csi.args[vt->parser.v.csi.argi] = CSI_ARG_MISSING;
+         break;
+@@ -251,7 +260,8 @@
+       }
+       else if(c >= 0x40 && c <= 0x7e) {
+         vt->parser.intermed[vt->parser.intermedlen] = 0;
+-        do_csi(vt, c);
++        if(!vt->parser.v.csi.discard)
++          do_csi(vt, c);
+       }
+       /* else was invalid CSI */
+ 
+@@ -263,6 +273,10 @@
+       if(c >= '0' && c <= '9') {
+         if(vt->parser.v.osc.command == -1)
+           vt->parser.v.osc.command = 0;
++        else if(vt->parser.v.osc.command > 99999) {
++          vt->parser.v.osc.command = 1000000;
++          break;
++        }
+         else
+           vt->parser.v.osc.command *= 10;
+         vt->parser.v.osc.command += c - '0';
+@@ -376,8 +390,8 @@
+   }
+ 
+   if(string_start) {
+-    size_t string_len = bytes + pos - string_start;
+-    if(vt->parser.in_esc)
++    size_t string_len = (string_start ? (size_t)(bytes + pos - string_start) : 0);
++    if(vt->parser.in_esc && string_len)
+       string_len -= 1;
+     string_fragment(vt, string_start, string_len, false);
+   }
+diff -ruN a/libvterm-0.3.3/src/pen.c b/libvterm-0.3.3/src/pen.c
+--- a/src/pen.c	2023-08-03 20:43:52.000000000 +0200
++++ b/src/pen.c	2026-12-26 15:15:34.257819788 +0100
+@@ -93,20 +93,32 @@
+   switch(palette) {
+   case 2: // RGB mode - 3 args contain colour values directly
+     if(argcount < 3)
+-      return argcount;
++      return argcount > 0 ? argcount : 0;
+ 
+-    vterm_color_rgb(col, CSI_ARG(args[0]), CSI_ARG(args[1]), CSI_ARG(args[2]));
++    {
++      long r = CSI_ARG_OR(args[0], 0);
++      long g = CSI_ARG_OR(args[1], 0);
++      long b = CSI_ARG_OR(args[2], 0);
++      if(r < 0) r = 0; else if(r > 255) r = 255;
++      if(g < 0) g = 0; else if(g > 255) g = 255;
++      if(b < 0) b = 0; else if(b > 255) b = 255;
++      vterm_color_rgb(col, r, g, b);
++    }
+ 
+     return 3;
+ 
+   case 5: // XTerm 256-colour mode
+-    if (!argcount || CSI_ARG_IS_MISSING(args[0])) {
+-      return argcount ? 1 : 0;
++    if(argcount < 1 || CSI_ARG_IS_MISSING(args[0])) {
++      return argcount >= 1 ? 1 : 0;
+     }
+ 
+-    vterm_color_indexed(col, args[0]);
++    {
++      long idx = CSI_ARG(args[0]);
++      if(idx >= 0 && idx < 256)
++        vterm_color_indexed(col, idx);
++    }
+ 
+-    return argcount ? 1 : 0;
++    return 1;
+ 
+   default:
+     DEBUG_LOG("Unrecognised colour palette %d\n", palette);
+@@ -308,7 +320,7 @@
+ 
+     case 4: // Underline
+       state->pen.underline = VTERM_UNDERLINE_SINGLE;
+-      if(CSI_ARG_HAS_MORE(args[argi])) {
++      if(CSI_ARG_HAS_MORE(args[argi]) && argi + 1 < argcount) {
+         argi++;
+         switch(CSI_ARG(args[argi])) {
+           case 0:
+@@ -403,7 +415,7 @@
+       break;
+ 
+     case 38: // Foreground colour alternative palette
+-      if(argcount - argi < 1)
++      if(argcount - argi < 2)
+         return;
+       argi += 1 + lookup_colour(state, CSI_ARG(args[argi+1]), args+argi+2, argcount-argi-2, &state->pen.fg);
+       setpenattr_col(state, VTERM_ATTR_FOREGROUND, state->pen.fg);
+@@ -421,7 +433,7 @@
+       break;
+ 
+     case 48: // Background colour alternative palette
+-      if(argcount - argi < 1)
++      if(argcount - argi < 2)
+         return;
+       argi += 1 + lookup_colour(state, CSI_ARG(args[argi+1]), args+argi+2, argcount-argi-2, &state->pen.bg);
+       setpenattr_col(state, VTERM_ATTR_BACKGROUND, state->pen.bg);
+@@ -464,11 +476,11 @@
+     if(!done)
+       DEBUG_LOG("libvterm: Unhandled CSI SGR %ld\n", arg);
+ 
+-    while(CSI_ARG_HAS_MORE(args[argi++]));
++    while(argi < argcount && CSI_ARG_HAS_MORE(args[argi++]));
+   }
+ }
+ 
+-static int vterm_state_getpen_color(const VTermColor *col, int argi, long args[], int fg)
++static int vterm_state_getpen_color(const VTermColor *col, int argi, long args[], int argcount, int fg)
+ {
+     /* Do nothing if the given color is the default color */
+     if (( fg && VTERM_COLOR_IS_DEFAULT_FG(col)) ||
+@@ -480,18 +492,20 @@
+     if (VTERM_COLOR_IS_INDEXED(col)) {
+         const uint8_t idx = col->indexed.idx;
+         if (idx < 8) {
+-            args[argi++] = (idx + (fg ? 30 : 40));
++            if (argi < argcount)
++                args[argi++] = (idx + (fg ? 30 : 40));
+         }
+         else if (idx < 16) {
+-            args[argi++] = (idx - 8 + (fg ? 90 : 100));
++            if (argi < argcount)
++                args[argi++] = (idx - 8 + (fg ? 90 : 100));
+         }
+-        else {
++        else if (argi + 3 <= argcount) {
+             args[argi++] = CSI_ARG_FLAG_MORE | (fg ? 38 : 48);
+             args[argi++] = CSI_ARG_FLAG_MORE | 5;
+             args[argi++] = idx;
+         }
+     }
+-    else if (VTERM_COLOR_IS_RGB(col)) {
++    else if (VTERM_COLOR_IS_RGB(col) && argi + 5 <= argcount) {
+         args[argi++] = CSI_ARG_FLAG_MORE | (fg ? 38 : 48);
+         args[argi++] = CSI_ARG_FLAG_MORE | 2;
+         args[argi++] = CSI_ARG_FLAG_MORE | col->rgb.red;
+@@ -505,40 +519,40 @@
+ {
+   int argi = 0;
+ 
+-  if(state->pen.bold)
++  if(state->pen.bold && argi < argcount)
+     args[argi++] = 1;
+ 
+-  if(state->pen.italic)
++  if(state->pen.italic && argi < argcount)
+     args[argi++] = 3;
+ 
+-  if(state->pen.underline == VTERM_UNDERLINE_SINGLE)
++  if(state->pen.underline == VTERM_UNDERLINE_SINGLE && argi < argcount)
+     args[argi++] = 4;
+-  if(state->pen.underline == VTERM_UNDERLINE_CURLY)
++  if(state->pen.underline == VTERM_UNDERLINE_CURLY && argi + 2 <= argcount)
+     args[argi++] = 4 | CSI_ARG_FLAG_MORE, args[argi++] = 3;
+ 
+-  if(state->pen.blink)
++  if(state->pen.blink && argi < argcount)
+     args[argi++] = 5;
+ 
+-  if(state->pen.reverse)
++  if(state->pen.reverse && argi < argcount)
+     args[argi++] = 7;
+ 
+-  if(state->pen.conceal)
++  if(state->pen.conceal && argi < argcount)
+     args[argi++] = 8;
+ 
+-  if(state->pen.strike)
++  if(state->pen.strike && argi < argcount)
+     args[argi++] = 9;
+ 
+-  if(state->pen.font)
++  if(state->pen.font && argi < argcount)
+     args[argi++] = 10 + state->pen.font;
+ 
+-  if(state->pen.underline == VTERM_UNDERLINE_DOUBLE)
++  if(state->pen.underline == VTERM_UNDERLINE_DOUBLE && argi < argcount)
+     args[argi++] = 21;
+ 
+-  argi = vterm_state_getpen_color(&state->pen.fg, argi, args, true);
++  argi = vterm_state_getpen_color(&state->pen.fg, argi, args, argcount, true);
+ 
+-  argi = vterm_state_getpen_color(&state->pen.bg, argi, args, false);
++  argi = vterm_state_getpen_color(&state->pen.bg, argi, args, argcount, false);
+ 
+-  if(state->pen.small) {
++  if(state->pen.small && argi < argcount) {
+     if(state->pen.baseline == VTERM_BASELINE_RAISE)
+       args[argi++] = 73;
+     else if(state->pen.baseline == VTERM_BASELINE_LOWER)
+diff -ruN a/libvterm-0.3.3/src/screen.c b/libvterm-0.3.3/src/screen.c
+--- a/src/screen.c	2023-08-03 20:43:52.000000000 +0200
++++ b/src/screen.c	2026-12-26 15:15:34.258107440 +0100
+@@ -186,8 +186,11 @@
+   if(i < VTERM_MAX_CHARS_PER_CELL)
+     cell->chars[i] = 0;
+ 
+-  for(int col = 1; col < info->width; col++)
+-    getcell(screen, pos.row, pos.col + col)->chars[0] = (uint32_t)-1;
++  for(int col = 1; col < info->width; col++) {
++    ScreenCell *next = getcell(screen, pos.row, pos.col + col);
++    if(next)
++      next->chars[0] = (uint32_t)-1;
++  }
+ 
+   VTermRect rect = {
+     .start_row = pos.row,
+@@ -226,6 +229,11 @@
+       sb_pushline_from_row(screen, row);
+   }
+ 
++  if(dest.start_row < 0 || src.start_row < 0 || dest.start_col < 0 || src.start_col < 0 ||
++     dest.end_row > screen->rows || src.end_row > screen->rows ||
++     dest.end_col > screen->cols || src.end_col > screen->cols ||
++     src.end_col <= src.start_col || dest.end_row <= dest.start_row)
++    return 1;
+   int cols = src.end_col - src.start_col;
+   int downward = src.start_row - dest.start_row;
+ 
+@@ -276,6 +284,8 @@
+ 
+     for(int col = rect.start_col; col < rect.end_col; col++) {
+       ScreenCell *cell = getcell(screen, row, col);
++      if(!cell)
++        continue;
+ 
+       if(selective && cell->pen.protected_cell)
+         continue;
+@@ -534,7 +544,7 @@
+   while(old_row >= 0) {
+     int old_row_end = old_row;
+     /* TODO: Stop if dwl or dhl */
+-    while(REFLOW && old_lineinfo && old_row >= 0 && old_lineinfo[old_row].continuation)
++    while(REFLOW && old_lineinfo && old_row > 0 && old_lineinfo[old_row].continuation)
+       old_row--;
+     int old_row_start = old_row;
+ 
+@@ -596,7 +606,7 @@
+ #endif
+ 
+     if(new_row_start < 0) {
+-      if(old_row_start <= old_cursor.row && old_cursor.row < old_row_end) {
++      if(old_row_start <= old_cursor.row && old_cursor.row <= old_row_end) {
+         new_cursor.row = 0;
+         new_cursor.col = old_cursor.col;
+         if(new_cursor.col >= new_cols)
+@@ -633,6 +643,12 @@
+         count--;
+       }
+ 
++      if(new_col > 0 && old_row <= old_row_end && old_col < old_cols &&
++         old_buffer[old_row * old_cols + old_col].chars[0] == (uint32_t)-1)
++        clearcell(screen, &new_buffer[new_row * new_cols + new_col - 1]);
++      if(new_col > 0 && new_buffer[new_row * new_cols].chars[0] == (uint32_t)-1)
++        clearcell(screen, &new_buffer[new_row * new_cols]);
++
+       if(old_cursor.row == old_row && old_cursor.col >= old_col) {
+         new_cursor.row = new_row, new_cursor.col = (old_cursor.col - old_col + new_col);
+         if(new_cursor.col >= new_cols)
+diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
+--- a/src/state.c	2026-12-26 15:15:34.239563101 +0100
++++ b/src/state.c	2026-12-26 15:15:34.258034759 +0100
+@@ -113,6 +113,10 @@
+ {
+   if(!downward && !rightward)
+     return;
++  if(rect.start_row < 0 || rect.start_col < 0 ||
++     rect.end_row <= rect.start_row || rect.end_col <= rect.start_col ||
++     rect.end_row > state->rows || rect.end_col > state->cols)
++    return;
+ 
+   int rows = rect.end_row - rect.start_row;
+   if(downward > rows)
+@@ -309,7 +313,8 @@
+    * glyph output */
+   if(vterm_unicode_is_combining(codepoints[i])) {
+     /* See if the cursor has moved since */
+-    if(state->pos.row == state->combine_pos.row && state->pos.col == state->combine_pos.col + state->combine_width) {
++    if(state->combine_width > 0 && state->pos.row == state->combine_pos.row &&
++       state->pos.col == state->combine_pos.col + (state->at_phantom ? 0 : state->combine_width)) {
+ #ifdef DEBUG_GLYPH_COMBINE
+       int printpos;
+       printf("DEBUG: COMBINING SPLIT GLYPH of chars {");
+@@ -325,9 +330,9 @@
+ 
+       /* Add extra ones */
+       while(i < npoints && vterm_unicode_is_combining(codepoints[i])) {
+-        if(saved_i >= state->combine_chars_size)
+-          grow_combine_buffer(state);
+-        state->combine_chars[saved_i++] = codepoints[i++];
++        if(saved_i < VTERM_MAX_CHARS_PER_CELL)
++          state->combine_chars[saved_i++] = codepoints[i];
++        i++;
+       }
+       if(saved_i >= state->combine_chars_size)
+         grow_combine_buffer(state);
+@@ -364,13 +369,10 @@
+     for( ; i < glyph_ends; i++) {
+       chars[i - glyph_starts] = codepoints[i];
+       int this_width = vterm_unicode_width(codepoints[i]);
+-#ifdef DEBUG
+-      if(this_width < 0) {
+-        fprintf(stderr, "Text with negative-width codepoint U+%04x\n", codepoints[i]);
+-        abort();
+-      }
+-#endif
+-      width += this_width;
++      if(this_width < 0)
++        width = -1;
++      else if(width >= 0)
++        width += this_width;
+     }
+ 
+     while(i < npoints && vterm_unicode_is_combining(codepoints[i]))
+@@ -379,6 +381,9 @@
+     chars[glyph_ends - glyph_starts] = 0;
+     i--;
+ 
++    if(width <= 0)
++      continue;
++
+ #ifdef DEBUG_GLYPH_COMBINE
+     int printpos;
+     printf("DEBUG: COMBINED GLYPH of %d chars {", glyph_ends - glyph_starts);
+@@ -580,6 +585,10 @@
+     VTermPos oldpos = state->pos;
+ 
+     state->pos = state->saved.pos;
++    if(state->pos.row < 0) state->pos.row = 0;
++    if(state->pos.row >= state->rows) state->pos.row = state->rows - 1;
++    if(state->pos.col < 0) state->pos.col = 0;
++    if(state->pos.col >= THISROWWIDTH(state)) state->pos.col = THISROWWIDTH(state) - 1;
+ 
+     settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, state->saved.mode.cursor_visible);
+     settermprop_bool(state, VTERM_PROP_CURSORBLINK,   state->saved.mode.cursor_blink);
+@@ -608,8 +617,9 @@
+         state->vt->mode.ctrl8bit = 0;
+         break;
+ 
+-      case 'G': // S8C1T
+-        state->vt->mode.ctrl8bit = 1;
++      case 'G': // S8C1T (keep 7-bit replies in UTF-8 mode)
++        if(!state->vt->mode.utf8)
++          state->vt->mode.ctrl8bit = 1;
+         break;
+ 
+       default:
+@@ -626,12 +636,20 @@
+         if(state->mode.leftrightmargin)
+           break;
+         set_lineinfo(state, state->pos.row, NO_FORCE, DWL_ON, DHL_TOP);
++        if(state->pos.col >= THISROWWIDTH(state)) {
++          state->pos.col = THISROWWIDTH(state) - 1;
++          state->at_phantom = 0;
++        }
+         break;
+ 
+       case '4': // DECDHL bottom
+         if(state->mode.leftrightmargin)
+           break;
+         set_lineinfo(state, state->pos.row, NO_FORCE, DWL_ON, DHL_BOTTOM);
++        if(state->pos.col >= THISROWWIDTH(state)) {
++          state->pos.col = THISROWWIDTH(state) - 1;
++          state->at_phantom = 0;
++        }
+         break;
+ 
+       case '5': // DECSWL
+@@ -644,6 +662,10 @@
+         if(state->mode.leftrightmargin)
+           break;
+         set_lineinfo(state, state->pos.row, NO_FORCE, DWL_ON, DHL_OFF);
++        if(state->pos.col >= THISROWWIDTH(state)) {
++          state->pos.col = THISROWWIDTH(state) - 1;
++          state->at_phantom = 0;
++        }
+         break;
+ 
+       case '8': // DECALN
+@@ -1237,16 +1259,20 @@
+     break;
+ 
+   case 0x62: { // REP - ECMA-48 8.3.103
++    if(state->combine_width <= 0 || !state->combine_chars[0])
++      break;
+     const int row_width = THISROWWIDTH(state);
+     count = CSI_ARG_COUNT(args[0]);
+-    col = state->pos.col + count;
++    if(count > row_width)
++      count = row_width;
++    col = state->pos.col + count * state->combine_width;
+     UBOUND(col, row_width);
+-    while (state->pos.col < col) {
++    while(state->pos.col + state->combine_width <= col) {
+       putglyph(state, state->combine_chars, state->combine_width, state->pos);
+       state->pos.col += state->combine_width;
+     }
+-    if (state->pos.col + state->combine_width >= row_width) {
+-      if (state->mode.autowrap) {
++    if(state->pos.col + state->combine_width >= row_width) {
++      if(state->mode.autowrap) {
+         state->at_phantom = 1;
+         cancel_phantom = 0;
+       }
+@@ -1833,7 +1859,7 @@
+   if(!frag.final)
+     return;
+ 
+-  switch(tmp[0] | tmp[1]<<8 | tmp[2]<<16) {
++  switch((unsigned char)tmp[0] | ((unsigned char)tmp[1]<<8) | ((unsigned char)tmp[2]<<16)) {
+     case 'm': {
+       // Query SGR
+       long args[20];
+@@ -1878,7 +1904,7 @@
+ 
+     case ' '|('q'<<8): {
+       // Query DECSCUSR
+-      int reply;
++      int reply = 2;
+       switch(state->mode.cursor_shape) {
+         case VTERM_PROP_CURSORSHAPE_BLOCK:     reply = 2; break;
+         case VTERM_PROP_CURSORSHAPE_UNDERLINE: reply = 4; break;
+@@ -1986,10 +2012,24 @@
+   state->rows = rows;
+   state->cols = cols;
+ 
++  UBOUND(state->scrollregion_top, state->rows - 1);
+   if(state->scrollregion_bottom > -1)
+     UBOUND(state->scrollregion_bottom, state->rows);
++  if(SCROLLREGION_BOTTOM(state) <= state->scrollregion_top) {
++    state->scrollregion_top = 0;
++    state->scrollregion_bottom = -1;
++  }
++  UBOUND(state->scrollregion_left, state->cols - 1);
+   if(state->scrollregion_right > -1)
+     UBOUND(state->scrollregion_right, state->cols);
++  if(state->scrollregion_right > -1 && state->scrollregion_right <= state->scrollregion_left) {
++    state->scrollregion_left = 0;
++    state->scrollregion_right = -1;
++  }
++  UBOUND(state->saved.pos.row, state->rows - 1);
++  UBOUND(state->saved.pos.col, state->cols - 1);
++  state->combine_width = 0;
++  state->combine_chars[0] = 0;
+ 
+   VTermStateFields fields = {
+     .pos       = state->pos,
+@@ -2082,6 +2122,10 @@
+     state->fallbacks->reset(hard, state->fbdata);
+   if(state->mode.alt_screen)
+     settermprop_bool(state, VTERM_PROP_ALTSCREEN, 0);
++  state->combine_width = 0;
++  state->combine_chars[0] = 0;
++  state->saved.pos.row = 0;
++  state->saved.pos.col = 0;
+   state->scrollregion_top = 0;
+   state->scrollregion_bottom = -1;
+   state->scrollregion_left = 0;
+diff -ruN a/libvterm-0.3.3/src/vterm.c b/libvterm-0.3.3/src/vterm.c
+--- a/src/vterm.c	2023-08-03 20:43:52.000000000 +0200
++++ b/src/vterm.c	2026-12-26 15:15:34.258165610 +0100
+@@ -157,10 +157,11 @@
+ 
+ INTERNAL void vterm_push_output_vsprintf(VTerm *vt, const char *format, va_list args)
+ {
+-  size_t len = vsnprintf(vt->tmpbuffer, vt->tmpbuffer_len,
++  int len = vsnprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+       format, args);
+ 
+-  vterm_push_output_bytes(vt, vt->tmpbuffer, len);
++  if(len > 0 && (size_t)len < vt->tmpbuffer_len)
++    vterm_push_output_bytes(vt, vt->tmpbuffer, (size_t)len);
+ }
+ 
+ INTERNAL void vterm_push_output_sprintf(VTerm *vt, const char *format, ...)
+@@ -173,26 +174,27 @@
+ 
+ INTERNAL void vterm_push_output_sprintf_ctrl(VTerm *vt, unsigned char ctrl, const char *fmt, ...)
+ {
+-  size_t cur;
+-
++  int n;
+   if(ctrl >= 0x80 && !vt->mode.ctrl8bit)
+-    cur = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
++    n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+         ESC_S "%c", ctrl - 0x40);
+   else
+-    cur = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
++    n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+         "%c", ctrl);
+ 
+-  if(cur >= vt->tmpbuffer_len)
++  if(n < 0 || (size_t)n >= vt->tmpbuffer_len)
+     return;
++  size_t cur = (size_t)n;
+ 
+   va_list args;
+   va_start(args, fmt);
+-  cur += vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
++  n = vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+       fmt, args);
+   va_end(args);
+ 
+-  if(cur >= vt->tmpbuffer_len)
++  if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+     return;
++  cur += (size_t)n;
+ 
+   vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
+ }
+@@ -200,34 +202,38 @@
+ INTERNAL void vterm_push_output_sprintf_str(VTerm *vt, unsigned char ctrl, bool term, const char *fmt, ...)
+ {
+   size_t cur = 0;
++  int n;
+ 
+   if(ctrl) {
+     if(ctrl >= 0x80 && !vt->mode.ctrl8bit)
+-      cur = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
++      n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+           ESC_S "%c", ctrl - 0x40);
+     else
+-      cur = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
++      n = snprintf(vt->tmpbuffer, vt->tmpbuffer_len,
+           "%c", ctrl);
+ 
+-    if(cur >= vt->tmpbuffer_len)
++    if(n < 0 || (size_t)n >= vt->tmpbuffer_len)
+       return;
++    cur = (size_t)n;
+   }
+ 
+   va_list args;
+   va_start(args, fmt);
+-  cur += vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
++  n = vsnprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+       fmt, args);
+   va_end(args);
+ 
+-  if(cur >= vt->tmpbuffer_len)
++  if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+     return;
++  cur += (size_t)n;
+ 
+   if(term) {
+-    cur += snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
++    n = snprintf(vt->tmpbuffer + cur, vt->tmpbuffer_len - cur,
+         vt->mode.ctrl8bit ? "\x9C" : ESC_S "\\"); // ST
+ 
+-    if(cur >= vt->tmpbuffer_len)
++    if(n < 0 || (size_t)n >= vt->tmpbuffer_len - cur)
+       return;
++    cur += (size_t)n;
+   }
+ 
+   vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
+diff -ruN a/libvterm-0.3.3/src/vterm_internal.h b/libvterm-0.3.3/src/vterm_internal.h
+--- a/src/vterm_internal.h	2023-08-03 20:43:52.000000000 +0200
++++ b/src/vterm_internal.h	2026-12-26 15:15:34.241628286 +0100
+@@ -212,6 +212,7 @@
+         int leaderlen;
+         char leader[CSI_LEADER_MAX];
+ 
++        bool discard;
+         int argi;
+         long args[CSI_ARGS_MAX];
+       } csi;

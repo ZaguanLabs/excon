@@ -1,0 +1,186 @@
+.TH EXCON 1 "December 2026" "Excon 1.0.0" "User Commands"
+.SH NAME
+excon \- unprivileged full-screen Linux virtual terminal emulator
+.SH SYNOPSIS
+.B excon
+[\fB\-\-check\fR]
+[\fB\-\-defaults\fR]
+[\fB\-\-profile\fR]
+[\fB\-\-version\fR]
+[\fB\-\-help\fR]
+.SH DESCRIPTION
+.B excon
+runs a single unprivileged terminal session directly on an active local Linux
+virtual terminal (VT) without X11, Wayland, or a desktop environment.
+It starts from an authenticated text login, launches the user's interactive
+shell inside a private pseudo-terminal (PTY) with
+.BR TERM=excon ,
+and restores the launching login shell on exit.
+.PP
+On systems with one active connected DRM/KMS output,
+.B excon
+renders into double-buffered XRGB8888 scanout buffers with TrueType/OpenType
+fonts (including HarfBuzz OpenType ligature shaping and Fontconfig fallback)
+or Linux PSF1/PSF2 console bitmap fonts, and 24-bit colour.
+On EFI-only text consoles without an enabled DRM output,
+.B excon
+automatically falls back to its sanitized VT text backend while retaining full
+XKB keyboard decoding, Kitty keyboard negotiation, and local scrollback.
+.PP
+.B excon
+refuses to run as root, over SSH, inside a nested session
+.RB ( EXCON=1 ),
+or on an inactive VT.
+Session and device access are mediated by
+.BR systemd-logind (8)
+through
+.BR libseat .
+.SH OPTIONS
+.TP
+.B \-\-check
+Validate configuration, display backend detection, XKB keyboard layout,
+fonts, terminfo entry, login shell, and active local VT ownership without
+taking any devices or changing terminal modes.
+.TP
+.B \-\-defaults
+Ignore
+.I $XDG_CONFIG_HOME/excon/config
+(and
+.IR ~/.config/excon/config )
+and system layout detection, using built-in defaults only.
+.TP
+.B \-\-profile
+Print a frame-timing summary (average and maximum durations for foreground
+checks, frame extraction, pixel blitting, page-flip submission, and vblank
+wait) to stderr on exit.
+.TP
+.B \-\-version
+Print version information and exit.
+.TP
+.B \-\-help
+Print usage information and exit.
+.SH KEYBOARD AND MOUSE SHORTCUTS
+.TP
+.B Ctrl+Alt+F1 .. Ctrl+Alt+F12
+Request a local virtual terminal switch via
+.BR libseat .
+Keep
+.B tty1
+as a stock Linux recovery console.
+.TP
+.B Shift+PageUp / Shift+PageDown
+Browse primary screen scrollback history locally.
+.TP
+.B /
+Enter incremental UTF-8 literal search while browsing history.
+Type to jump immediately; press
+.B Enter
+to keep the match or
+.B Esc
+to cancel search and return to the prior history position.
+.TP
+.B n / N
+Jump to the previous (older) or next (newer) search match while browsing.
+.TP
+.B Up / Down / Home / End / Esc
+Scroll one line, jump to oldest history, or return to live output while
+browsing history.
+.TP
+.B Space
+In history mode, anchor or cancel a keyboard selection.
+Extend with arrow keys,
+.BR PageUp ,
+.BR PageDown ,
+.BR Home ,
+and
+.BR End .
+.TP
+.B Mouse drag / Mouse wheel
+Drag with the left mouse button to select text locally (hold
+.B Shift
+to bypass application mouse reporting).
+Scroll the wheel to browse primary history when the application has not
+enabled mouse reporting.
+.TP
+.B Ctrl+Shift+C / Ctrl+Shift+V
+Copy the current selection to the session-local clipboard, or paste into the
+live PTY.
+Multiline pastes require explicit confirmation
+.RB ( Enter
+to paste,
+.B Esc
+to cancel).
+The shortcut letters can be customized in
+.BR excon (5).
+The session-local clipboard is cleared on exit.
+.TP
+.B Ctrl+= / Ctrl++ / Ctrl+\- / Ctrl+0
+Increase, decrease, or reset the DRM font size at runtime and notify the PTY
+via
+.BR TIOCSWINSZ .
+.SH PROTOCOLS AND SECURITY
+.B excon
+implements the Kitty keyboard protocol (flags 1, 2, 4, and 8), synchronized
+updates (mode 2026 with a 145 ms refresh deadline), bracketed paste (mode 2004),
+focus events (mode 1004), SGR mouse reporting (modes 1000 and 1006), and
+read-only default colour queries (OSC 10/11).
+.PP
+Remote clipboard access (OSC 52), Kitty graphics/file transfers (APC),
+remote command execution, and core dumps
+.RB ( PR_SET_DUMPABLE=0 )
+are disabled.
+Unsafe control bytes and bidirectional overrides are stripped from copied text
+so pasted content cannot break out of bracketed paste.
+.SH ENVIRONMENT
+.TP
+.B XDG_CONFIG_HOME
+Directory containing
+.I excon/config
+(defaults to
+.IR ~/.config ).
+.TP
+.B TERM
+Set to
+.B excon
+in the child shell.
+Remote SSH hosts require the matching
+.B excon-terminfo
+package or a user-local
+.I ~/.terminfo
+installation.
+.TP
+.B COLORTERM
+Set to
+.B truecolor
+in the child shell when using the DRM backend.
+.TP
+.B EXCON
+Set to
+.B 1
+in the child shell to prevent nested launches and opt-in login loops.
+.SH FILES
+.TP
+.I ~/.config/excon/config
+Optional per-user configuration file. See
+.BR excon (5).
+.TP
+.I /usr/share/excon/excon.ti
+Terminfo source description for installing on remote hosts via
+.BR "tic \-x \-o ~/.terminfo excon.ti" .
+.TP
+.I /usr/share/excon/tty2-login-hook.sh
+Optional opt-in Bash/POSIX login hook for automatic start on
+.BR tty2 .
+.TP
+.I /usr/share/excon/tty2-login-hook.zsh
+Optional opt-in Zsh login hook for automatic start on
+.BR tty2 .
+.SH EXIT STATUS
+Returns 0 on clean exit (or passing
+.BR \-\-check ),
+1 on runtime or preflight failure, and 2 on invalid command-line arguments.
+.SH SEE ALSO
+.BR excon (5),
+.BR infocmp (1),
+.BR tic (1),
+.BR systemd-logind (8)

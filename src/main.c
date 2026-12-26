@@ -1,0 +1,827 @@
+#define _GNU_SOURCE
+#include "config/config.h"
+#include "display/kms.h"
+#include "display/text.h"
+#include "input/devices.h"
+#include "pty/pty.h"
+#include "render/render.h"
+#include "seat/session.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <limits.h>
+#include <locale.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/prctl.h>
+#include <sys/signalfd.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef MC_VERSION
+#define MC_VERSION "0.1.0-dev"
+#endif
+
+enum channel { BUS, SIGNALS, HOTPLUG, KEYS, CARD, CHILD, CHANNELS };
+struct prof {
+    unsigned w, h, hz;
+    uint64_t frames, skipped, flips;
+    uint64_t fg_ns, fg_max, frame_ns, frame_max, render_ns, render_max;
+    uint64_t ioctl_ns, ioctl_max, wait_ns, wait_max;
+    int64_t flip_at_ns;
+};
+
+struct app {
+    struct mc_config config;
+    struct mc_session session;
+    struct mc_pty pty;
+    struct mc_term *term;
+    struct mc_frame frame, shown, cache[2];
+    struct mc_font *font;
+    struct mc_device card;
+    struct mc_kms kms;
+    struct mc_devices devices;
+    struct libseat *seat;
+    struct udev *udev;
+    struct udev_monitor *monitor;
+    int poll_fd, signals, rows, cols, pixels;
+    bool text, enabled, active, failed, done, dirty, writing, paused_read, profile;
+    int64_t next_frame, sync_end, flip_end, stall, switching;
+    struct prof prof;
+    char shell[PATH_MAX];
+    const char *stage;
+};
+
+static int64_t clock_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static void prof_add(uint64_t *sum, uint64_t *max, int64_t dt)
+{
+    if (dt < 0)
+        dt = 0;
+    *sum += (uint64_t)dt;
+    if ((uint64_t)dt > *max)
+        *max = (uint64_t)dt;
+}
+
+static int64_t clock_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static bool watch(struct app *a, int fd, enum channel ch, int op, uint32_t events)
+{
+    struct epoll_event event = {.events = events, .data.u32 = ch};
+    return epoll_ctl(a->poll_fd, op, fd, &event) == 0;
+}
+
+static void unwatch(struct app *a, int fd)
+{
+    if (a->poll_fd >= 0 && fd >= 0)
+        epoll_ctl(a->poll_fd, EPOLL_CTL_DEL, fd, NULL);
+}
+
+static bool listen_fd(struct app *a, int fd, enum channel ch)
+{
+    return watch(a, fd, ch, EPOLL_CTL_ADD, EPOLLIN);
+}
+
+static bool sync_pty_watch(struct app *a)
+{
+    if (a->pty.fd < 0)
+        return true;
+    uint32_t events = (a->paused_read ? 0u : EPOLLIN) | (a->writing ? EPOLLOUT : 0u);
+    return watch(a, a->pty.fd, CHILD, EPOLL_CTL_MOD, events);
+}
+
+static bool console_write(void *ctx, const char *data, size_t length)
+{
+    (void)ctx;
+    return mc_text_write(data, length);
+}
+
+static bool frame_equal(const struct mc_frame *x, const struct mc_frame *y)
+{
+    if (!x->cells || !y->cells || x->rows != y->rows || x->cols != y->cols ||
+        x->cursor != y->cursor)
+        return false;
+    if (x->cursor && (x->cursor_row != y->cursor_row || x->cursor_col != y->cursor_col))
+        return false;
+    return !memcmp(x->cells, y->cells, (size_t)x->rows * x->cols * sizeof *x->cells);
+}
+
+static bool save_frame(struct mc_frame *dst, const struct mc_frame *src)
+{
+    if (!mc_cache(dst, src))
+        return false;
+    memcpy(dst->cells, src->cells, (size_t)src->rows * src->cols * sizeof *src->cells);
+    dst->cursor = src->cursor;
+    dst->cursor_row = src->cursor_row;
+    dst->cursor_col = src->cursor_col;
+    return true;
+}
+
+static bool show(struct app *a, int64_t now)
+{
+    int64_t t0 = a->profile ? clock_ns() : 0;
+    if (!mc_term_frame(a->term, &a->frame))
+        return false;
+    if (a->profile)
+        prof_add(&a->prof.frame_ns, &a->prof.frame_max, clock_ns() - t0);
+    struct mc_devices *d = &a->devices;
+    int ptr_idx = -1;
+    struct mc_cell ptr_saved = {0};
+    if (d->pointer && d->x >= 0 && d->y >= 0 && d->x < a->cols && d->y < a->rows) {
+        int px = (int)d->x;
+        ptr_idx = (int)d->y * a->cols + px;
+        if (!a->frame.cells[ptr_idx].width && px > 0)
+            ptr_idx--;
+        ptr_saved = a->frame.cells[ptr_idx];
+        a->frame.cells[ptr_idx].reverse = !a->frame.cells[ptr_idx].reverse;
+        a->frame.cells[ptr_idx].underline = 1;
+    }
+    bool ok = true;
+    if (a->text) {
+        ok = mc_console(&a->frame, &a->cache[0], console_write, NULL);
+        if (ok && a->profile)
+            a->prof.frames++;
+    } else {
+        if (a->kms.shown && frame_equal(&a->frame, &a->shown)) {
+            if (a->profile)
+                a->prof.skipped++;
+            a->dirty = false;
+            a->sync_end = 0;
+            if (ptr_idx >= 0)
+                a->frame.cells[ptr_idx] = ptr_saved;
+            return true;
+        }
+        unsigned index = a->kms.next;
+        struct mc_buffer *b = &a->kms.buffers[index];
+        drmModeModeInfo *m = &a->kms.mode;
+        int64_t r0 = a->profile ? clock_ns() : 0;
+        ok = mc_pixels(a->font, &a->frame, &a->cache[index], b->pixels, m->hdisplay, m->vdisplay,
+                       b->pitch, b->bytes);
+        if (ok && a->profile)
+            prof_add(&a->prof.render_ns, &a->prof.render_max, clock_ns() - r0);
+        if (ok) {
+            int64_t p0 = a->profile ? clock_ns() : 0;
+            if (!mc_kms_present(&a->kms)) {
+                a->stage = "DRM present";
+                ok = false;
+            } else if (a->profile) {
+                int64_t p1 = clock_ns();
+                prof_add(&a->prof.ioctl_ns, &a->prof.ioctl_max, p1 - p0);
+                a->prof.frames++;
+                if (a->kms.pending)
+                    a->prof.flip_at_ns = p1;
+            }
+        }
+        if (ok)
+            ok = save_frame(&a->shown, &a->frame);
+        if (ok)
+            a->flip_end = now + 2000;
+    }
+    if (ptr_idx >= 0)
+        a->frame.cells[ptr_idx] = ptr_saved;
+    if (!ok)
+        return false;
+    a->next_frame = a->text ? now + 20 : 0;
+    a->dirty = false;
+    a->sync_end = 0;
+    return true;
+}
+
+static bool geometry(struct app *a)
+{
+    int rows, cols;
+    if (a->text) {
+        if (!mc_text_size(&rows, &cols))
+            return false;
+    } else {
+        rows = a->kms.mode.vdisplay / mc_font_height(a->font);
+        cols = a->kms.mode.hdisplay / mc_font_width(a->font);
+        if (rows > MC_MAX_ROWS)
+            rows = MC_MAX_ROWS;
+        if (cols > MC_MAX_COLS)
+            cols = MC_MAX_COLS;
+    }
+    if (rows < 3 || cols < 12)
+        return false;
+    bool resized = (a->rows != rows || a->cols != cols);
+    if (resized && (!mc_term_resize(a->term, rows, cols) ||
+                    (a->pty.fd >= 0 && !mc_pty_resize(&a->pty, rows, cols))))
+        return false;
+    a->rows = rows;
+    a->cols = cols;
+    a->devices.x = cols / 2;
+    a->devices.y = rows / 2;
+    a->devices.cell_w = a->text ? 9 : mc_font_width(a->font);
+    a->devices.cell_h = a->text ? 18 : mc_font_height(a->font);
+    mc_frame_free(&a->shown);
+    mc_frame_free(&a->cache[0]);
+    mc_frame_free(&a->cache[1]);
+    a->dirty = true;
+    /* Let the child app process SIGWINCH and redraw before flipping so font
+     * zoom transitions in one tear-free frame without intermediate flashes. */
+    if (resized && a->kms.shown && !a->text && a->pty.fd >= 0)
+        a->next_frame = clock_ms() + 25;
+    return true;
+}
+
+static bool zoom(struct app *a)
+{
+    int change = mc_term_zoom(a->term);
+    if (!change || a->text)
+        return true;
+    int size;
+    if (mc_font_bitmap(a->font)) {
+        int base = mc_font_base_height(a->font);
+        int cur = mc_font_height(a->font) / base;
+        int next = change == 2 ? 1 : cur + change;
+        if (next < 1 || next > 3 || next == cur)
+            return true;
+        size = next * base;
+    } else {
+        size = change == 2 ? a->config.pixels : a->pixels + change;
+    }
+    if (size < 8 || size > 48 || size == a->pixels)
+        return true;
+    struct mc_font *font = mc_font_open(a->config.font, size);
+    if (!font)
+        return true;
+    if (mc_font_width(font) * 12 > a->kms.mode.hdisplay ||
+        mc_font_height(font) * 3 > a->kms.mode.vdisplay) {
+        mc_font_free(font);
+        return true;
+    }
+    mc_font_free(a->font);
+    a->font = font;
+    a->pixels = size;
+    return geometry(a);
+}
+
+static void release(struct app *a, bool active)
+{
+    if (a->card.fd >= 0) {
+        unwatch(a, a->card.fd);
+        if (!mc_kms_stop(&a->kms, active))
+            a->failed = true;
+        if (!mc_close_device(a->seat, &a->card))
+            a->failed = true;
+    }
+    if (a->text && a->session.text && active)
+        mc_text_end();
+    if (a->devices.panel.input)
+        unwatch(a, libinput_get_fd(a->devices.panel.input));
+    if (!mc_devices_stop(&a->devices))
+        a->failed = true;
+    if (a->monitor) {
+        unwatch(a, udev_monitor_get_fd(a->monitor));
+        a->monitor = udev_monitor_unref(a->monitor);
+    }
+    mc_frame_free(&a->shown);
+    a->active = false;
+}
+
+static void enable(struct libseat *seat, void *ctx)
+{
+    (void)seat;
+    struct app *a = ctx;
+    a->enabled = true;
+}
+
+static void disable(struct libseat *seat, void *ctx)
+{
+    struct app *a = ctx;
+    a->enabled = false;
+    a->switching = 0;
+    if (a->active && !mc_term_focus(a->term, false))
+        a->failed = true;
+    release(a, false);
+    if (libseat_disable_seat(seat))
+        a->failed = true;
+}
+
+static bool input_start(struct app *a)
+{
+    if (!mc_panel_open(&a->devices.panel, a->seat, a->udev, true))
+        return false;
+    mc_devices_sync(&a->devices);
+    return listen_fd(a, libinput_get_fd(a->devices.panel.input), KEYS);
+}
+
+static bool acquire(struct app *a)
+{
+    a->stage = "foreground VT ownership";
+    if (!mc_foreground(&a->session, true))
+        return false;
+    a->stage = "device monitoring";
+    a->monitor = udev_monitor_new_from_netlink(a->udev, "udev");
+    if (!a->monitor ||
+        udev_monitor_filter_add_match_subsystem_devtype(a->monitor, "input", NULL) < 0 ||
+        (!a->text &&
+         udev_monitor_filter_add_match_subsystem_devtype(a->monitor, "drm", NULL) < 0) ||
+        udev_monitor_enable_receiving(a->monitor) < 0 ||
+        !listen_fd(a, udev_monitor_get_fd(a->monitor), HOTPLUG))
+        return false;
+    a->stage = "seat keyboard";
+    if (!input_start(a))
+        return false;
+    if (a->text) {
+        a->stage = "text console";
+        if (!mc_text_begin())
+            return false;
+        a->session.text = true;
+    } else {
+        a->stage = "DRM output";
+        if (!mc_open_card(a->seat, a->udev, &a->card) ||
+            !mc_kms_prepare_mode(&a->kms, a->card.fd, a->config.max_refresh) ||
+            !listen_fd(a, a->card.fd, CARD))
+            return false;
+        a->prof.w = a->kms.mode.hdisplay;
+        a->prof.h = a->kms.mode.vdisplay;
+        a->prof.hz = a->kms.mode.vrefresh;
+    }
+    a->stage = "first frame";
+    if (!geometry(a) || !show(a, clock_ms()))
+        return false;
+    a->stage = "interactive PTY";
+    if (a->pty.fd < 0) {
+        if (!mc_pty_open(&a->pty, a->shell, a->rows, a->cols, !a->text) ||
+            !listen_fd(a, a->pty.fd, CHILD))
+            return false;
+        /* Lock down the parent parser/renderer after spawning the child shell so
+         * Excon itself can never gain privileges via exec, while the user's
+         * interactive shell still functions normally. */
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+            return false;
+    } else if (!mc_term_focus(a->term, true))
+        return false;
+    a->active = true;
+    a->stage = "session";
+    return true;
+}
+
+static bool change(struct app *a)
+{
+    struct udev_device *d = udev_monitor_receive_device(a->monitor);
+    if (!d)
+        return errno == EAGAIN;
+    const char *sub = udev_device_get_subsystem(d), *name = udev_device_get_sysname(d);
+    const char *action = udev_device_get_action(d);
+    bool drm = sub && !strcmp(sub, "drm");
+    bool rebuild = name && !strncmp(name, "event", 5) && action &&
+                   (!strcmp(action, "add") || !strcmp(action, "remove"));
+    udev_device_unref(d);
+    if (drm) {
+        a->stage = "DRM topology change";
+        return false;
+    }
+    if (rebuild) {
+        a->stage = "input hotplug";
+        if (a->devices.panel.input)
+            unwatch(a, libinput_get_fd(a->devices.panel.input));
+        if (!mc_devices_stop(&a->devices) || !input_start(a))
+            return false;
+        a->stage = "session";
+    }
+    return true;
+}
+
+static void switch_vt(void *ctx, unsigned vt)
+{
+    struct app *a = ctx;
+    if (!a->active || vt == a->session.vt || a->switching)
+        return;
+    /* The kernel can hand off scanout before logind's pause signal reaches
+     * our bus. Defer presentation without treating a request as a grant. */
+    a->switching = clock_ms() + 500;
+    if (libseat_switch_session(a->seat, (int)vt) < 0) {
+        a->stage = "VT switch";
+        a->failed = true;
+    }
+}
+
+static bool read_pty(struct app *a)
+{
+    /* Cap each read to 1 KiB so even worst-case query reply amplification
+     * (~15x from DECRQSS SGR) fits inside the remaining MC_QUEUE headroom
+     * before backpressure pauses EPOLLIN. */
+    char bytes[1024];
+    int64_t limit = clock_ms() + 3;
+    for (int i = 0; i < 256; i++) {
+        if (a->pty.length > MC_QUEUE / 2) {
+            if (!a->paused_read) {
+                a->paused_read = true;
+                if (!sync_pty_watch(a))
+                    return false;
+            }
+            break;
+        }
+        ssize_t n = read(a->pty.fd, bytes, sizeof bytes);
+        if (n == 0 || (n < 0 && errno == EIO)) {
+            a->done = true;
+            return true;
+        }
+        if (n < 0)
+            return errno == EAGAIN || errno == EINTR;
+        if (!mc_term_feed(a->term, bytes, (size_t)n))
+            return false;
+        a->dirty = true;
+        if (!mc_term_sync(a->term))
+            a->sync_end = 0;
+        if (a->pty.length > MC_QUEUE / 2) {
+            if (!a->paused_read) {
+                a->paused_read = true;
+                if (!sync_pty_watch(a))
+                    return false;
+            }
+            break;
+        }
+        if (clock_ms() >= limit)
+            break;
+    }
+    return true;
+}
+
+static bool send_pty(struct app *a, int64_t now)
+{
+    if (a->pty.fd < 0)
+        return true;
+    size_t before = a->pty.length;
+    enum mc_flush st = mc_pty_flush_status(&a->pty);
+    if (st == MC_FLUSH_EOF) {
+        a->done = true;
+        return true;
+    }
+    if (st == MC_FLUSH_ERR)
+        return false;
+    if (before != a->pty.length || !a->pty.length)
+        a->stall = 0;
+    bool waiting = a->pty.length != 0;
+    if (waiting && !a->stall)
+        a->stall = now + 5000;
+    if (a->stall && a->stall <= now) {
+        /* Cancel a stalled outgoing transfer cleanly rather than dropping half
+         * a sequence or hanging seat control. */
+        mc_pty_cancel(&a->pty);
+        a->stall = 0;
+        waiting = false;
+    }
+    bool resume = a->paused_read && a->pty.length <= MC_QUEUE / 4;
+    if (waiting != a->writing || resume) {
+        a->writing = waiting;
+        if (resume)
+            a->paused_read = false;
+        if (!sync_pty_watch(a))
+            return false;
+    }
+    return true;
+}
+
+static int64_t earlier(int64_t a, int64_t b)
+{
+    return a && a < b ? a : b;
+}
+
+static bool loop(struct app *a)
+{
+    while (!a->done) {
+        if (libseat_dispatch(a->seat, 0) < 0 || a->failed)
+            return false;
+        if (a->enabled && !a->active) {
+            if (!acquire(a))
+                return false;
+            continue;
+        }
+        int64_t now = clock_ms(), due = earlier(a->stall, INT64_MAX);
+        struct mc_devices *d = &a->devices;
+        if (a->switching && now >= a->switching) {
+            if (!mc_foreground(&a->session, true))
+                return false;
+            a->switching = 0;
+        }
+        due = earlier(a->switching, due);
+        if (a->active && !a->switching && d->repeat) {
+            if (now >= d->repeat) {
+                if (!mc_input_event(d->input, d->slot, d->code, MC_REPEAT))
+                    return false;
+                d->repeat = now + 1000 / a->config.rate;
+                a->dirty = true;
+            }
+            due = earlier(d->repeat, due);
+        }
+        if (!send_pty(a, now))
+            return false;
+        due = earlier(a->stall, due);
+        if (a->active && !a->switching) {
+            if (!zoom(a))
+                return false;
+            if (a->kms.pending) {
+                if (now >= a->flip_end) {
+                    a->stage = "page flip timeout";
+                    return false;
+                }
+                due = earlier(a->flip_end, due);
+            } else if (a->dirty) {
+                if (mc_term_sync(a->term) && !a->sync_end)
+                    a->sync_end = now + 145;
+                int64_t at = mc_term_sync(a->term) ? a->sync_end : a->next_frame;
+                if (now >= at) {
+                    int64_t f0 = a->profile ? clock_ns() : 0;
+                    bool fg = mc_foreground(&a->session, true);
+                    if (a->profile)
+                        prof_add(&a->prof.fg_ns, &a->prof.fg_max, clock_ns() - f0);
+                    if (!fg || !show(a, now)) {
+                        if (mc_foreground(&a->session, true))
+                            return false;
+                        a->switching = now + 500;
+                        due = earlier(a->switching, due);
+                    }
+                    if (a->kms.pending)
+                        due = earlier(a->flip_end, due);
+                } else
+                    due = earlier(at, due);
+            }
+        }
+        now = clock_ms();
+        int timeout = -1;
+        if (due != INT64_MAX) {
+            int64_t diff = due > now ? due - now : 0;
+            timeout = diff > INT_MAX ? INT_MAX : (int)diff;
+        }
+        struct epoll_event events[CHANNELS];
+        int n = epoll_wait(a->poll_fd, events, CHANNELS, timeout);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return false;
+        uint32_t ready[CHANNELS] = {0};
+        for (int i = 0; i < n; i++)
+            ready[events[i].data.u32] |= events[i].events;
+        if (ready[BUS] & (EPOLLHUP | EPOLLERR))
+            return false;
+        if (ready[BUS])
+            continue;
+        if (ready[SIGNALS]) {
+            struct signalfd_siginfo sig;
+            if (read(a->signals, &sig, sizeof sig) != sizeof sig)
+                return false;
+            if (sig.ssi_signo == SIGWINCH) {
+                if (a->active && a->text && !geometry(a))
+                    return false;
+            } else if (sig.ssi_signo == SIGCHLD) {
+                if (sig.ssi_pid == (unsigned)a->pty.pid &&
+                    (sig.ssi_code == CLD_EXITED || sig.ssi_code == CLD_KILLED ||
+                     sig.ssi_code == CLD_DUMPED))
+                    a->done = true;
+            } else
+                a->done = true;
+            continue;
+        }
+        if ((ready[HOTPLUG] | ready[CARD] | ready[KEYS]) & (EPOLLERR | EPOLLHUP))
+            return false;
+        if (ready[HOTPLUG]) {
+            if (!change(a))
+                return false;
+            continue;
+        }
+        if (ready[KEYS]) {
+            if (!mc_devices_read(d, a->term, &a->config, a->rows, a->cols, clock_ms()))
+                return false;
+            a->dirty = true;
+        }
+        if (ready[CARD]) {
+            bool was_pending = a->kms.pending;
+            if (!mc_kms_dispatch(&a->kms)) {
+                a->stage = "DRM dispatch";
+                return false;
+            }
+            if (a->profile && was_pending && !a->kms.pending && a->prof.flip_at_ns) {
+                prof_add(&a->prof.wait_ns, &a->prof.wait_max, clock_ns() - a->prof.flip_at_ns);
+                a->prof.flips++;
+                a->prof.flip_at_ns = 0;
+            }
+        }
+        if (ready[CHILD] & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
+            if (!read_pty(a))
+                return false;
+        }
+    }
+    return !a->failed;
+}
+
+static bool prepare(struct app *a)
+{
+    a->stage = "event loop";
+    sigset_t mask;
+    sigemptyset(&mask);
+    int sigs[] = {SIGTERM, SIGHUP, SIGINT, SIGTSTP, SIGWINCH, SIGCHLD, SIGQUIT};
+    for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++)
+        sigaddset(&mask, sigs[i]);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) || signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        return false;
+    a->poll_fd = epoll_create1(EPOLL_CLOEXEC);
+    a->signals = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (a->poll_fd < 0 || a->signals < 0 || !listen_fd(a, a->signals, SIGNALS))
+        return false;
+    a->stage = "logind seat control";
+    if (setenv("LIBSEAT_BACKEND", "logind", 1) || setenv("XDG_SESSION_ID", a->session.id, 1) ||
+        unsetenv("XDG_SESSION_TYPE") || unsetenv("DBUS_SYSTEM_BUS_ADDRESS"))
+        return false;
+    static const struct libseat_seat_listener listener = {enable, disable};
+    a->udev = udev_new();
+    return a->udev && (a->seat = libseat_open_seat(&listener, a)) &&
+           listen_fd(a, libseat_get_fd(a->seat), BUS);
+}
+
+static bool finish(struct app *a)
+{
+    release(a, a->enabled && mc_foreground(&a->session, true));
+    if (a->seat && libseat_close_seat(a->seat))
+        a->failed = true;
+    if (a->enabled && !mc_foreground(&a->session, false)) {
+        fprintf(stderr, "VT restoration not verified after %s.\n", a->stage);
+        a->stage = "VT restoration";
+        a->failed = true;
+    }
+    mc_pty_close(&a->pty);
+    if (a->signals >= 0)
+        close(a->signals);
+    if (a->poll_fd >= 0)
+        close(a->poll_fd);
+    mc_input_free(a->devices.input);
+    mc_term_free(a->term);
+    mc_frame_free(&a->frame);
+    mc_frame_free(&a->shown);
+    for (int i = 0; i < 2; i++)
+        mc_frame_free(&a->cache[i]);
+    mc_font_free(a->font);
+    if (a->udev)
+        udev_unref(a->udev);
+    if (a->profile && (a->prof.frames || a->prof.skipped)) {
+        uint64_t f = a->prof.frames ? a->prof.frames : 1;
+        uint64_t fl = a->prof.flips ? a->prof.flips : 1;
+        uint64_t all = a->prof.frames + a->prof.skipped;
+        if (!all)
+            all = 1;
+        fprintf(stderr,
+                "Excon profile (%ux%u @ %u Hz, grid=%dx%d, frames=%llu, skipped=%llu, "
+                "flips=%llu)\n"
+                "  mc_foreground : avg=%6.1f us  max=%6.1f us\n"
+                "  mc_term_frame : avg=%6.1f us  max=%6.1f us\n"
+                "  mc_pixels     : avg=%6.1f us  max=%6.1f us\n"
+                "  drmPageFlip   : avg=%6.1f us  max=%6.1f us\n"
+                "  vblank wait   : avg=%6.1f us  max=%6.1f us\n",
+                a->prof.w, a->prof.h, a->prof.hz, a->cols, a->rows,
+                (unsigned long long)a->prof.frames, (unsigned long long)a->prof.skipped,
+                (unsigned long long)a->prof.flips, (double)a->prof.fg_ns / (double)all / 1000.0,
+                (double)a->prof.fg_max / 1000.0, (double)a->prof.frame_ns / (double)all / 1000.0,
+                (double)a->prof.frame_max / 1000.0, (double)a->prof.render_ns / (double)f / 1000.0,
+                (double)a->prof.render_max / 1000.0, (double)a->prof.ioctl_ns / (double)f / 1000.0,
+                (double)a->prof.ioctl_max / 1000.0, (double)a->prof.wait_ns / (double)fl / 1000.0,
+                (double)a->prof.wait_max / 1000.0);
+    }
+    free(a->session.id);
+    return !a->failed;
+}
+
+static bool sysfs_equals(const char *path, const char *expected)
+{
+    FILE *f = fopen(path, "re");
+    char buf[32];
+    if (!f)
+        return false;
+    size_t len = strlen(expected);
+    bool match = fgets(buf, sizeof buf, f) &&
+                 (!strcmp(buf, expected) || (!strncmp(buf, expected, len) && buf[len] == '\n'));
+    fclose(f);
+    return match;
+}
+
+static int outputs(void)
+{
+    glob_t files = {0};
+    int count = 0;
+    int result = glob("/sys/class/drm/card[0-9]*-*/enabled", 0, NULL, &files);
+    if (result && result != GLOB_NOMATCH)
+        count = -1;
+    for (size_t i = 0; i < files.gl_pathc; i++) {
+        if (!sysfs_equals(files.gl_pathv[i], "enabled"))
+            continue;
+        char status[PATH_MAX];
+        size_t len = strlen(files.gl_pathv[i]);
+        if (len > 7 && len < sizeof status) {
+            memcpy(status, files.gl_pathv[i], len - 7);
+            memcpy(status + len - 7, "status", 7);
+            if (!sysfs_equals(status, "connected"))
+                continue;
+        }
+        count++;
+    }
+    globfree(&files);
+    return count;
+}
+
+static bool check(struct app *a, bool defaults, bool verbose)
+{
+    a->stage = "configuration";
+    if (!mc_config_read(&a->config, defaults))
+        return false;
+    int active = outputs();
+    a->text = a->config.backend == MC_TEXT || (a->config.backend == MC_AUTO && active != 1);
+    a->pixels = a->config.pixels;
+    bool terminfo = mc_terminfo_ok("excon");
+    struct passwd *pw = getpwuid(getuid());
+    bool shell = false;
+    if (pw && pw->pw_shell && *pw->pw_shell == '/' && strlen(pw->pw_shell) < sizeof a->shell) {
+        strcpy(a->shell, pw->pw_shell);
+        struct stat st;
+        shell = stat(a->shell, &st) == 0 && S_ISREG(st.st_mode) && !access(a->shell, X_OK);
+    }
+    bool local = mc_session_check(&a->session);
+    int rows = 24, cols = 80;
+    if (local && a->text)
+        local = mc_text_size(&rows, &cols);
+    if (!a->text || verbose)
+        a->font = mc_font_open(a->config.font, a->pixels);
+    a->term = mc_term_new(rows, cols, mc_pty_queue, &a->pty);
+    if (!a->term || !mc_term_limits(a->term, a->config.lines, (size_t)a->config.mib * 1024 * 1024))
+        return false;
+    mc_term_shortcuts(a->term, a->config.copy, a->config.paste);
+    a->devices.input =
+        mc_input_new_variant(a->term, a->config.layout, a->config.variant, switch_vt, a);
+    if (verbose)
+        printf("Config %s\nBackend %s (%d enabled DRM outputs)\nLayout %s%s%s %s\nFont %s\n"
+               "Terminfo %s\nShell %s\nActive local VT %s\n",
+               defaults              ? "defaults"
+               : a->config.from_file ? "file OK"
+                                     : "defaults (no user file)",
+               a->text ? "text" : "drm", active, a->config.layout, a->config.variant[0] ? "/" : "",
+               a->config.variant, a->devices.input ? "OK" : "unavailable",
+               a->font   ? "OK"
+               : a->text ? "unused"
+                         : "unavailable",
+               terminfo ? "OK" : "missing", shell ? "OK" : "unavailable", local ? "yes" : "no");
+    if (!local || getenv("EXCON"))
+        a->stage = "unprivileged foreground VT login required";
+    else if (!shell)
+        a->stage = "login shell";
+    else if (!terminfo)
+        a->stage = "missing excon terminfo";
+    else if (!a->devices.input)
+        a->stage = "keyboard layout";
+    else if (!a->text && (active != 1 || !a->font))
+        a->stage = "DRM output or font";
+    else
+        return true;
+    return false;
+}
+
+int main(int argc, char **argv)
+{
+    if (prctl(PR_SET_DUMPABLE, 0) != 0)
+        return 1;
+    setlocale(LC_ALL, "");
+    bool verbose = false, defaults = false, profile = false;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--check"))
+            verbose = true;
+        else if (!strcmp(argv[i], "--defaults"))
+            defaults = true;
+        else if (!strcmp(argv[i], "--profile"))
+            profile = true;
+        else if (!strcmp(argv[i], "--version")) {
+            puts("Excon " MC_VERSION);
+            return 0;
+        } else {
+            puts("Usage: excon [--check] [--defaults] [--profile] [--version] [--help]\n"
+                 "Run from an active local Linux VT. Ctrl+Alt+F1 switches to tty1.");
+            return strcmp(argv[i], "--help") ? 2 : 0;
+        }
+    }
+    struct app *a = calloc(1, sizeof *a);
+    if (!a)
+        return 1;
+    a->profile = profile;
+    a->pty.fd = a->signals = a->poll_fd = a->card.fd = -1;
+    bool ok = check(a, defaults, verbose) && (verbose || (prepare(a) && loop(a)));
+    if (!finish(a))
+        ok = false;
+    if (!ok)
+        fprintf(stderr, "Excon stopped during %s.\n", a->stage);
+    free(a);
+    return ok ? 0 : 1;
+}

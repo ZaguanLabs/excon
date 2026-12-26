@@ -1,0 +1,48 @@
+--- a/include/vterm.h
++++ b/include/vterm.h
+@@ -447,6 +447,11 @@
+   int (*apc)(VTermStringFragment frag, void *user);
+   int (*pm)(VTermStringFragment frag, void *user);
+   int (*sos)(VTermStringFragment frag, void *user);
++  /* Optional hooks in the private Excon build. Returning true from
++   * pre_csi consumes the complete sequence before the state machine. */
++  int (*pre_csi)(const char *, const long [], int, const char *, char, void *);
++  void (*before_scroll)(VTermRect, int, int, void *);
++  void (*reset)(int hard, void *);
+ } VTermStateFallbacks;
+ 
+ typedef struct {
+--- a/src/state.c
++++ b/src/state.c
+@@ -125,6 +125,9 @@
+     rightward = cols;
+   else if(rightward < -cols)
+     rightward = -cols;
++
++  if(state->fallbacks && state->fallbacks->before_scroll)
++    state->fallbacks->before_scroll(rect, downward, rightward, state->fbdata);
+ 
+   // Update lineinfo if full line
+   if(rect.start_col == 0 && rect.end_col == state->cols && rightward == 0) {
+@@ -929,6 +932,10 @@
+   int leader_byte = 0;
+   int intermed_byte = 0;
+   int cancel_phantom = 1;
++
++  if(state->fallbacks && state->fallbacks->pre_csi &&
++     state->fallbacks->pre_csi(leader, args, argcount, intermed, command, state->fbdata))
++    return 1;
+ 
+   if(leader && leader[0]) {
+     if(leader[1]) // longer than 1 char
+@@ -2071,6 +2078,10 @@
+ 
+ void vterm_state_reset(VTermState *state, int hard)
+ {
++  if(state->fallbacks && state->fallbacks->reset)
++    state->fallbacks->reset(hard, state->fbdata);
++  if(state->mode.alt_screen)
++    settermprop_bool(state, VTERM_PROP_ALTSCREEN, 0);
+   state->scrollregion_top = 0;
+   state->scrollregion_bottom = -1;
+   state->scrollregion_left = 0;

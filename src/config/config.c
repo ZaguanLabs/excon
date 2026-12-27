@@ -21,6 +21,61 @@ static bool number(const char *s, int min, int max, int *out)
     return true;
 }
 
+/* Parse a screensaver timeout: "0" / "off", plain seconds ("300"), or
+ * suffixed/compound durations ("30s", "5m", "1h", "1m30s"). Bounded to 5..86400s. */
+static bool duration(const char *s, int *out)
+{
+    if (!strcmp(s, "0") || !strcmp(s, "off")) {
+        *out = 0;
+        return true;
+    }
+    if (!isdigit((unsigned char)*s))
+        return false;
+    const char *p = s;
+    long total = 0;
+    int last_rank = 4; /* 3=h, 2=m, 1=s */
+    while (*p) {
+        if (!isdigit((unsigned char)*p))
+            return false;
+        char *end = NULL;
+        errno = 0;
+        long v = strtol(p, &end, 10);
+        if (errno || end == p || v < 0 || v > 86400)
+            return false;
+        long mult = 1;
+        int rank = 1;
+        if (*end == '\0') {
+            if (p != s)
+                return false; /* bare trailing number after a suffixed unit */
+            p = end;
+        } else {
+            if (*end == 'h') {
+                mult = 3600;
+                rank = 3;
+            } else if (*end == 'm') {
+                mult = 60;
+                rank = 2;
+            } else if (*end == 's') {
+                mult = 1;
+                rank = 1;
+            } else {
+                return false;
+            }
+            if (rank >= last_rank)
+                return false;
+            last_rank = rank;
+            p = end + 1;
+        }
+        if (v > (86400 - total) / mult)
+            return false;
+        total += v * mult;
+    }
+    if (total < 5 || total > 86400)
+        return false;
+    *out = (int)total;
+    return true;
+}
+
 static bool ident(const char *val, size_t max_len)
 {
     return strlen(val) < max_len && !val[strspn(val, "abcdefghijklmnopqrstuvwxyz0123456789_-")];
@@ -66,6 +121,23 @@ static bool value(struct mc_config *c, const char *key, const char *val)
         strcpy(c->font, val);
         return true;
     }
+    if (!strcmp(key, "screensaver")) {
+        if (strlen(val) >= sizeof c->screensaver)
+            return false;
+        bool has_nonspace = false;
+        for (const unsigned char *p = (const unsigned char *)val; *p; p++) {
+            if (*p < 32 || *p >= 127)
+                return false;
+            if (*p != ' ')
+                has_nonspace = true;
+        }
+        if (!has_nonspace)
+            return false;
+        strcpy(c->screensaver, val);
+        return true;
+    }
+    if (!strcmp(key, "screensaver_timeout"))
+        return duration(val, &c->screensaver_timeout);
     static const struct {
         char name[16];
         int16_t min, max;
@@ -122,6 +194,10 @@ bool mc_config_parse(struct mc_config *c, const char *path)
     }
     if (c->copy == c->paste) {
         fprintf(stderr, "copy_key and paste_key must differ.\n");
+        return false;
+    }
+    if (c->screensaver_timeout > 0 && !c->screensaver[0]) {
+        fprintf(stderr, "screensaver_timeout requires screensaver.\n");
         return false;
     }
     c->from_file = true;

@@ -38,3 +38,11 @@
 # Ctrl+Shift+<key> shortcuts for local clipboard copy and paste (a..z, must differ)
 #copy_key=c
 #paste_key=v
+
+# Optional idle screensaver command (executed directly, no shell) and timeout.
+# Launches in an isolated overlay after the configured idle period without
+# keyboard or mouse input; any key or mouse movement restores your session.
+# Timeout accepts off/0, seconds (e.g. 90 or 90s), minutes (5m), hours (1h),
+# or compound durations (1m30s), bounded to 5s..24h.
+#screensaver=ssvr --palette prism
+#screensaver_timeout=5m

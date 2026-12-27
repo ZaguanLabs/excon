@@ -1,8 +1,8 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.0.0
-Release:        %mkrel 0.rc1.6
+Version:        1.0.1
+Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
 License:        MIT
@@ -86,6 +86,11 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Sun Dec 27 2026 Excon Builders <builder@localhost> 1.0.1-1
+- Add optional idle screensaver overlay mode (screensaver and screensaver_timeout config keys)
+- Run screensaver in an isolated overlay terminal and absorb wake input cleanly without leaking keys
+- Validate configured screensaver command and duration in excon --check and add config/input/CLI tests
+
 * Sat Dec 26 2026 Excon Builders <builder@localhost> 1.0.0-0.rc1.6
 - 2x+ speed, memory, and binary-size optimizations across libvterm, history, input, and renderer
 - Add subprojects/packagefiles/libvterm-perf.patch (batch ASCII, row-pointer scroll, lazy altscreen)

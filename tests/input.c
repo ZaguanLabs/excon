@@ -209,6 +209,21 @@ static void norwegian(void)
     tap(in, KEY_A);
     expect_bytes(&out, "a");
 
+    /* Screensaver wake-key absorption: neither press nor subsequent release leaks,
+     * even under Kitty event-reporting mode (flag 2), while modifier state stays synced. */
+    FEED(t, CSI ">7u");
+    CHECK(mc_input_absorb(in, 0, KEY_A, MC_PRESS));
+    CHECK(mc_input_event(in, 0, KEY_A, MC_RELEASE));
+    expect_bytes(&out, "");
+    CHECK(mc_input_absorb(in, 0, KEY_LEFTSHIFT, MC_PRESS));
+    CHECK(mc_input_mods(in) == MC_SHIFT);
+    CHECK(mc_input_event(in, 0, KEY_LEFTSHIFT, MC_RELEASE));
+    CHECK(mc_input_mods(in) == 0);
+    expect_bytes(&out, "");
+    FEED(t, CSI "<u");
+    tap(in, KEY_A);
+    expect_bytes(&out, "a");
+
     mc_input_free(in);
     mc_term_free(t);
 }

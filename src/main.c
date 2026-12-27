@@ -28,7 +28,7 @@
 #define MC_VERSION "0.1.0-dev"
 #endif
 
-enum channel { BUS, SIGNALS, HOTPLUG, KEYS, CARD, CHILD, CHANNELS };
+enum channel { BUS, SIGNALS, HOTPLUG, KEYS, CARD, CHILD, SAVER, CHANNELS };
 struct prof {
     unsigned w, h, hz;
     uint64_t frames, skipped, flips;
@@ -40,9 +40,9 @@ struct prof {
 struct app {
     struct mc_config config;
     struct mc_session session;
-    struct mc_pty pty;
-    struct mc_term *term;
-    struct mc_frame frame, cache[2];
+    struct mc_pty pty, saver_pty;
+    struct mc_term *term, *saver_term;
+    struct mc_frame frame, saver_frame, cache[2];
     struct mc_font *font;
     struct mc_device card;
     struct mc_kms kms;
@@ -52,10 +52,12 @@ struct app {
     struct udev_monitor *monitor;
     int poll_fd, signals, rows, cols, pixels, exit_code;
     bool text, enabled, active, failed, done, dirty, writing, paused_read, profile, has_exit_code;
-    int64_t next_frame, sync_end, flip_end, stall, switching;
+    bool saver_ready, saver_active, saver_writing, saver_paused_read;
+    int64_t next_frame, sync_end, flip_end, stall, switching, last_input, saver_stall;
     struct prof prof;
-    char shell[PATH_MAX];
+    char shell[PATH_MAX], saver_path[PATH_MAX], saver_buf[256];
     char **run_argv;
+    char *saver_argv[33];
     const char *stage;
 };
 
@@ -115,6 +117,62 @@ static bool sync_pty_watch(struct app *a)
     return watch(a, a->pty.fd, CHILD, EPOLL_CTL_MOD, events);
 }
 
+static bool sync_saver_watch(struct app *a)
+{
+    if (a->saver_pty.fd < 0)
+        return true;
+    uint32_t events = (a->saver_paused_read ? 0u : EPOLLIN) | (a->saver_writing ? EPOLLOUT : 0u);
+    return watch(a, a->saver_pty.fd, SAVER, EPOLL_CTL_MOD, events);
+}
+
+static void saver_stop(struct app *a, int64_t now)
+{
+    bool was_active = a->saver_active;
+    if (a->saver_pty.fd >= 0)
+        unwatch(a, a->saver_pty.fd);
+    if (a->saver_pty.fd >= 0 || a->saver_pty.pid > 0)
+        mc_pty_close(&a->saver_pty);
+    if (a->saver_term) {
+        mc_term_free(a->saver_term);
+        a->saver_term = NULL;
+    }
+    mc_frame_free(&a->saver_frame);
+    a->saver_active = false;
+    a->saver_writing = false;
+    a->saver_paused_read = false;
+    a->saver_stall = 0;
+    a->devices.screensaver = false;
+    a->devices.woke = false;
+    a->devices.wake_motion = 0.0;
+    a->last_input = now;
+    if (was_active) {
+        a->sync_end = 0;
+        a->next_frame = 0;
+        a->dirty = true;
+    }
+}
+
+static void saver_start(struct app *a, int64_t now)
+{
+    if (!a->saver_ready || a->saver_active || !a->active || a->switching || a->pty.fd < 0)
+        return;
+    a->saver_term = mc_term_new(a->rows, a->cols, mc_pty_queue, &a->saver_pty);
+    if (!a->saver_term || !mc_term_limits(a->saver_term, 1, 64 * 1024) ||
+        !mc_pty_open_argv(&a->saver_pty, a->saver_path, a->saver_argv, a->rows, a->cols, !a->text) ||
+        !listen_fd(a, a->saver_pty.fd, SAVER)) {
+        saver_stop(a, now);
+        return;
+    }
+    a->saver_active = true;
+    a->devices.screensaver = true;
+    a->devices.pointer = false;
+    a->devices.woke = false;
+    a->devices.wake_motion = 0.0;
+    a->devices.repeat = 0;
+    a->sync_end = 0;
+    a->dirty = true;
+}
+
 static bool console_write(void *ctx, const char *data, size_t length)
 {
     (void)ctx;
@@ -146,43 +204,46 @@ static bool frame_matches_cache(const struct mc_frame *f, const struct mc_frame 
 
 static bool show(struct app *a, int64_t now)
 {
+    struct mc_term *view = a->saver_active ? a->saver_term : a->term;
+    struct mc_frame *f = a->saver_active ? &a->saver_frame : &a->frame;
     int64_t t0 = prof_begin(a);
-    if (!mc_term_frame(a->term, &a->frame))
+    if (!mc_term_frame(view, f))
         return false;
     prof_end(a, &a->prof.frame_ns, &a->prof.frame_max, t0);
     struct mc_devices *d = &a->devices;
     int ptr_idx = -1;
     struct mc_cell ptr_saved = {0};
-    if (d->pointer && d->x >= 0 && d->y >= 0 && d->x < a->cols && d->y < a->rows) {
+    if (!a->saver_active && d->pointer && d->x >= 0 && d->y >= 0 && d->x < a->cols &&
+        d->y < a->rows) {
         int px = (int)d->x;
         ptr_idx = (int)d->y * a->cols + px;
-        if (!a->frame.cells[ptr_idx].width && px > 0)
+        if (!f->cells[ptr_idx].width && px > 0)
             ptr_idx--;
-        ptr_saved = a->frame.cells[ptr_idx];
-        a->frame.cells[ptr_idx].reverse = !a->frame.cells[ptr_idx].reverse;
-        a->frame.cells[ptr_idx].underline = 1;
+        ptr_saved = f->cells[ptr_idx];
+        f->cells[ptr_idx].reverse = !f->cells[ptr_idx].reverse;
+        f->cells[ptr_idx].underline = 1;
     }
     bool ok = true;
     if (a->text) {
-        ok = mc_console(&a->frame, &a->cache[0], console_write, NULL);
+        ok = mc_console(f, &a->cache[0], console_write, NULL);
         if (ok && a->profile)
             a->prof.frames++;
     } else {
-        if (a->kms.shown && frame_matches_cache(&a->frame, &a->cache[a->kms.next ^ 1])) {
+        if (a->kms.shown && frame_matches_cache(f, &a->cache[a->kms.next ^ 1])) {
             if (a->profile)
                 a->prof.skipped++;
             a->dirty = false;
             a->sync_end = 0;
             if (ptr_idx >= 0)
-                a->frame.cells[ptr_idx] = ptr_saved;
+                f->cells[ptr_idx] = ptr_saved;
             return true;
         }
         unsigned index = a->kms.next;
         struct mc_buffer *b = &a->kms.buffers[index];
         drmModeModeInfo *m = &a->kms.mode;
         int64_t r0 = prof_begin(a);
-        ok = mc_pixels(a->font, &a->frame, &a->cache[index], b->pixels, m->hdisplay, m->vdisplay,
-                       b->pitch, b->bytes);
+        ok = mc_pixels(a->font, f, &a->cache[index], b->pixels, m->hdisplay, m->vdisplay, b->pitch,
+                       b->bytes);
         if (ok)
             prof_end(a, &a->prof.render_ns, &a->prof.render_max, r0);
         if (ok) {
@@ -201,7 +262,7 @@ static bool show(struct app *a, int64_t now)
             a->flip_end = now + 2000;
     }
     if (ptr_idx >= 0)
-        a->frame.cells[ptr_idx] = ptr_saved;
+        f->cells[ptr_idx] = ptr_saved;
     if (!ok)
         return false;
     a->next_frame = a->text ? now + 20 : 0;
@@ -230,6 +291,10 @@ static bool geometry(struct app *a)
     if (resized && (!mc_term_resize(a->term, rows, cols) ||
                     (a->pty.fd >= 0 && !mc_pty_resize(&a->pty, rows, cols))))
         return false;
+    if (resized && a->saver_active &&
+        (!mc_term_resize(a->saver_term, rows, cols) ||
+         (a->saver_pty.fd >= 0 && !mc_pty_resize(&a->saver_pty, rows, cols))))
+        saver_stop(a, clock_ms());
     a->rows = rows;
     a->cols = cols;
     a->devices.x = cols / 2;
@@ -280,6 +345,7 @@ static bool zoom(struct app *a)
 
 static void release(struct app *a, bool active)
 {
+    saver_stop(a, clock_ms());
     if (a->card.fd >= 0) {
         unwatch(a, a->card.fd);
         if (!mc_kms_stop(&a->kms, active))
@@ -379,6 +445,7 @@ static bool acquire(struct app *a)
     } else if (!mc_term_focus(a->term, true))
         return false;
     a->active = true;
+    a->last_input = clock_ms();
     a->stage = "session";
     return true;
 }
@@ -450,11 +517,80 @@ static bool read_pty(struct app *a)
             return errno == EAGAIN || errno == EINTR;
         if (!mc_term_feed(a->term, bytes, (size_t)n))
             return false;
-        a->dirty = true;
-        if (!mc_term_sync(a->term))
-            a->sync_end = 0;
+        if (!a->saver_active) {
+            a->dirty = true;
+            if (!mc_term_sync(a->term))
+                a->sync_end = 0;
+        }
     }
     return true;
+}
+
+static void read_saver_pty(struct app *a, int64_t now)
+{
+    if (!a->saver_active || a->saver_pty.fd < 0)
+        return;
+    char bytes[1024];
+    int64_t limit = now + 3;
+    for (int i = 0; i <= 256; i++) {
+        if (a->saver_pty.length > MC_QUEUE / 2) {
+            if (!a->saver_paused_read) {
+                a->saver_paused_read = true;
+                if (!sync_saver_watch(a))
+                    saver_stop(a, clock_ms());
+            }
+            break;
+        }
+        if (i == 256 || (i && clock_ms() >= limit))
+            break;
+        ssize_t n = read(a->saver_pty.fd, bytes, sizeof bytes);
+        if (n == 0 || (n < 0 && errno == EIO)) {
+            saver_stop(a, clock_ms());
+            return;
+        }
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EINTR)
+                saver_stop(a, clock_ms());
+            return;
+        }
+        if (!mc_term_feed(a->saver_term, bytes, (size_t)n)) {
+            saver_stop(a, clock_ms());
+            return;
+        }
+        a->dirty = true;
+        if (!mc_term_sync(a->saver_term))
+            a->sync_end = 0;
+    }
+}
+
+static void send_saver_pty(struct app *a, int64_t now)
+{
+    if (!a->saver_active || a->saver_pty.fd < 0)
+        return;
+    size_t before = a->saver_pty.length;
+    enum mc_flush st = mc_pty_flush_status(&a->saver_pty);
+    if (st != MC_FLUSH_OK) {
+        saver_stop(a, now);
+        return;
+    }
+    if (before != a->saver_pty.length || !a->saver_pty.length)
+        a->saver_stall = 0;
+    bool waiting = a->saver_pty.length != 0;
+    if (waiting && !a->saver_stall)
+        a->saver_stall = now + 5000;
+    if (a->saver_stall && a->saver_stall <= now) {
+        mc_pty_cancel(&a->saver_pty);
+        a->saver_stall = 0;
+        waiting = false;
+    }
+    bool resume = a->saver_paused_read && a->saver_pty.length <= MC_QUEUE / 4;
+    if (waiting != a->saver_writing || resume) {
+        a->saver_writing = waiting;
+        if (resume)
+            a->saver_paused_read = false;
+        if (!sync_saver_watch(a))
+            saver_stop(a, now);
+    }
 }
 
 static bool send_pty(struct app *a, int64_t now)
@@ -520,16 +656,27 @@ static bool loop(struct app *a)
                 if (!mc_input_event(d->input, d->slot, d->code, MC_REPEAT))
                     return false;
                 d->repeat = now + 1000 / a->config.rate;
+                a->last_input = now;
                 a->dirty = true;
             }
             due = earlier(d->repeat, due);
         }
         if (!send_pty(a, now))
             return false;
+        send_saver_pty(a, now);
         due = earlier(a->stall, due);
+        due = earlier(a->saver_stall, due);
+        if (a->saver_ready && !a->saver_active && a->active && !a->switching && a->pty.fd >= 0) {
+            int64_t saver_due = a->last_input + (int64_t)a->config.screensaver_timeout * 1000;
+            if (now >= saver_due)
+                saver_start(a, now);
+            else
+                due = earlier(saver_due, due);
+        }
         if (a->active && !a->switching) {
             if (!zoom(a))
                 return false;
+            struct mc_term *view = a->saver_active ? a->saver_term : a->term;
             if (a->kms.pending) {
                 if (now >= a->flip_end) {
                     a->stage = "page flip timeout";
@@ -537,9 +684,9 @@ static bool loop(struct app *a)
                 }
                 due = earlier(a->flip_end, due);
             } else if (a->dirty) {
-                if (mc_term_sync(a->term) && !a->sync_end)
+                if (mc_term_sync(view) && !a->sync_end)
                     a->sync_end = now + 145;
-                int64_t at = mc_term_sync(a->term) ? a->sync_end : a->next_frame;
+                int64_t at = mc_term_sync(view) ? a->sync_end : a->next_frame;
                 if (now >= at) {
                     int64_t f0 = prof_begin(a);
                     bool fg = mc_foreground(&a->session, true);
@@ -587,6 +734,10 @@ static bool loop(struct app *a)
                     (sig.ssi_code == CLD_EXITED || sig.ssi_code == CLD_KILLED ||
                      sig.ssi_code == CLD_DUMPED))
                     a->done = true;
+                else if (a->saver_active && sig.ssi_pid == (unsigned)a->saver_pty.pid &&
+                         (sig.ssi_code == CLD_EXITED || sig.ssi_code == CLD_KILLED ||
+                          sig.ssi_code == CLD_DUMPED))
+                    saver_stop(a, clock_ms());
             } else
                 a->done = true;
             continue;
@@ -599,9 +750,17 @@ static bool loop(struct app *a)
             continue;
         }
         if (ready[KEYS]) {
-            if (!mc_devices_read(d, a->term, &a->config, a->rows, a->cols, clock_ms()))
+            d->activity = false;
+            d->woke = false;
+            int64_t key_now = clock_ms();
+            if (!mc_devices_read(d, a->term, &a->config, a->rows, a->cols, key_now))
                 return false;
-            a->dirty = true;
+            if (d->activity)
+                a->last_input = key_now;
+            if (a->saver_active && d->woke)
+                saver_stop(a, key_now);
+            else if (!a->saver_active)
+                a->dirty = true;
         }
         if (ready[CARD]) {
             bool was_pending = a->kms.pending;
@@ -619,6 +778,8 @@ static bool loop(struct app *a)
             if (!read_pty(a))
                 return false;
         }
+        if (ready[SAVER] & (EPOLLIN | EPOLLERR | EPOLLHUP))
+            read_saver_pty(a, clock_ms());
     }
     return !a->failed;
 }
@@ -758,6 +919,30 @@ static bool resolve_command(const char *cmd, char out[PATH_MAX])
     return false;
 }
 
+static bool resolve_screensaver(struct app *a)
+{
+    if (!a->config.screensaver[0])
+        return false;
+    strcpy(a->saver_buf, a->config.screensaver);
+    size_t argc = 0;
+    char *p = a->saver_buf;
+    while (*p) {
+        while (*p == ' ')
+            p++;
+        if (!*p)
+            break;
+        if (argc >= sizeof a->saver_argv / sizeof *a->saver_argv - 1)
+            return false;
+        a->saver_argv[argc++] = p;
+        while (*p && *p != ' ')
+            p++;
+        if (*p)
+            *p++ = '\0';
+    }
+    a->saver_argv[argc] = NULL;
+    return argc > 0 && resolve_command(a->saver_argv[0], a->saver_path);
+}
+
 static void usage(void)
 {
     puts("Usage: excon [--check] [--defaults] [--profile] [--run <command> [args...]]\n"
@@ -784,6 +969,9 @@ static bool check(struct app *a, bool defaults, bool verbose)
             target = executable_file(a->shell);
         }
     }
+    bool saver_ok = resolve_screensaver(a);
+    a->saver_ready = saver_ok && a->config.screensaver_timeout > 0 &&
+                     (!target || strcmp(a->saver_path, a->shell) != 0);
     bool local = mc_session_check(&a->session);
     int rows = 24, cols = 80;
     if (local && a->text)
@@ -816,12 +1004,22 @@ static bool check(struct app *a, bool defaults, bool verbose)
         } else {
             printf("Shell %s\n", target ? "OK" : "unavailable");
         }
+        if (a->config.screensaver[0]) {
+            if (!saver_ok)
+                puts("Screensaver unavailable");
+            else if (a->config.screensaver_timeout > 0)
+                printf("Screensaver OK (%s, %ds)\n", a->saver_path, a->config.screensaver_timeout);
+            else
+                printf("Screensaver OK (%s, off)\n", a->saver_path);
+        }
         printf("Active local VT %s\n", local ? "yes" : "no");
     }
     if (!local || getenv("EXCON"))
         a->stage = "unprivileged foreground VT login required";
     else if (!target)
         a->stage = a->run_argv ? "command lookup" : "login shell";
+    else if (a->config.screensaver_timeout > 0 && !saver_ok)
+        a->stage = "screensaver lookup";
     else if (!terminfo)
         a->stage = "missing excon terminfo";
     else if (!a->devices.input)
@@ -867,7 +1065,7 @@ int main(int argc, char **argv)
         return 1;
     a->profile = profile;
     a->run_argv = run_argv;
-    a->pty.fd = a->signals = a->poll_fd = a->card.fd = -1;
+    a->pty.fd = a->saver_pty.fd = a->signals = a->poll_fd = a->card.fd = -1;
     bool ok = check(a, defaults, verbose) && (verbose || (prepare(a) && loop(a)));
     if (!finish(a))
         ok = false;

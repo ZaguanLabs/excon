@@ -299,6 +299,30 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
     return mc_term_key(in->term, &event);
 }
 
+bool mc_input_absorb(struct mc_input *in, unsigned device, unsigned code, enum mc_action action)
+{
+    if (!in || device >= MC_INPUT_SLOTS || code >= KEY_CNT ||
+        (action != MC_PRESS && action != MC_RELEASE))
+        return false;
+    uint8_t prev = key_get(in, device, code);
+    xkb_keycode_t key = code + 8;
+    if ((prev == UP) != (action == MC_PRESS))
+        return true;
+    if (action == MC_PRESS) {
+        key_set(in, device, code, LOCAL);
+        if (++in->count[code] == 1 &&
+            (xkb_state_update_key(in->state, key, XKB_KEY_DOWN) & XKB_STATE_MODS_EFFECTIVE))
+            refresh_mods(in);
+        reset_compose(in);
+    } else {
+        key_set(in, device, code, UP);
+        if (--in->count[code] == 0 &&
+            (xkb_state_update_key(in->state, key, XKB_KEY_UP) & XKB_STATE_MODS_EFFECTIVE))
+            refresh_mods(in);
+    }
+    return true;
+}
+
 bool mc_input_vt_switch(struct mc_input *in, unsigned device, unsigned code)
 {
     if (!in || device >= MC_INPUT_SLOTS || code >= KEY_CNT)

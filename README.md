@@ -87,6 +87,8 @@ repeat_delay_ms=400
 repeat_hz=28
 copy_key=c
 paste_key=v
+screensaver=ssvr --palette prism   # optional idle screensaver overlay command
+screensaver_timeout=5m             # off/0, or 5s..24h (e.g. 45s, 5m, 1m30s)
 ```
 
 Use `excon --defaults` to bypass user configuration, or `excon --profile` to print average/max frame and page-flip timings to `stderr` on exit.

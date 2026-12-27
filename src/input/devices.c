@@ -50,9 +50,16 @@ static bool key(struct mc_devices *d, struct libinput_event *e, int64_t now, int
     unsigned code = libinput_event_keyboard_get_key(k);
     bool down = libinput_event_keyboard_get_key_state(k) == LIBINPUT_KEY_STATE_PRESSED;
     d->pointer = false;
+    d->activity = true;
     if (down && is_fn_key(code) && live_evdev_mods(d) == (MC_CTRL | MC_ALT)) {
         d->repeat = 0;
         return mc_input_vt_switch(d->input, slot, code);
+    }
+    if (d->screensaver) {
+        d->repeat = 0;
+        if (down)
+            d->woke = true;
+        return mc_input_absorb(d->input, slot, code, down ? MC_PRESS : MC_RELEASE);
     }
     if (down && mc_input_repeats(d->input, code)) {
         d->slot = slot;
@@ -76,6 +83,34 @@ static void pointer(struct mc_devices *d, struct mc_term *t, struct libinput_eve
 {
     struct libinput_event_pointer *p = libinput_event_get_pointer_event(e);
     unsigned mods = mc_input_mods(d->input);
+    if (d->screensaver) {
+        switch (libinput_event_get_type(e)) {
+        case LIBINPUT_EVENT_POINTER_MOTION: {
+            double dx = libinput_event_pointer_get_dx(p);
+            double dy = libinput_event_pointer_get_dy(p);
+            if (!isfinite(dx) || !isfinite(dy))
+                break;
+            d->wake_motion += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            if (d->wake_motion >= 16.0) {
+                d->woke = true;
+                d->activity = true;
+            }
+            break;
+        }
+        case LIBINPUT_EVENT_POINTER_BUTTON:
+            if (libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED) {
+                d->woke = true;
+                d->activity = true;
+            }
+            break;
+        default:
+            d->woke = true;
+            d->activity = true;
+            break;
+        }
+        return;
+    }
+    d->activity = true;
     d->pointer = true;
     switch (libinput_event_get_type(e)) {
     case LIBINPUT_EVENT_POINTER_MOTION: {
@@ -179,7 +214,11 @@ bool mc_devices_stop(struct mc_devices *d)
 {
     d->repeat = 0;
     d->scroll = 0;
+    d->wake_motion = 0;
     d->pointer = false;
+    d->screensaver = false;
+    d->activity = false;
+    d->woke = false;
     bool ok = mc_panel_stop(&d->panel);
     return (!d->input || mc_input_reset(d->input)) && ok;
 }

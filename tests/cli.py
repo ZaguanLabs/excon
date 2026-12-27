@@ -118,6 +118,29 @@ def test_excon_cli(binary, terminfo_dir):
         if r.returncode != 1 or f"Command OK ({tool})" not in r.stdout:
             raise RuntimeError(r)
 
+        # Screensaver command and timeout validation in --check.
+        (xdg / "excon/config").write_text(
+            f"backend=text\nscreensaver={tool} --palette prism\nscreensaver_timeout=5m\n"
+        )
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or f"Screensaver OK ({tool}, 300s)" not in r.stdout:
+            raise RuntimeError(r)
+
+        (xdg / "excon/config").write_text(
+            "backend=text\nscreensaver=/nonexistent-excon-saver\nscreensaver_timeout=30s\n"
+        )
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Screensaver unavailable" not in r.stdout:
+            raise RuntimeError(r)
+
+        (xdg / "excon/config").write_text("backend=text\nscreensaver_timeout=30s\n")
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "screensaver_timeout requires screensaver" not in r.stderr:
+            raise RuntimeError(r)
+
 
 def make_exec(path, body):
     path.write_text("#!/bin/sh\n" + body + "\n")

@@ -3,8 +3,8 @@
 #include <stdbool.h>
 struct mc_config {
     enum { MC_AUTO, MC_TEXT, MC_DRM } backend;
-    char font[128], layout[32], variant[32];
-    int pixels, lines, mib, delay, rate;
+    char font[128], layout[32], variant[32], screensaver[256];
+    int pixels, lines, mib, delay, rate, screensaver_timeout;
     char copy, paste;
     bool from_file, max_refresh;
 };

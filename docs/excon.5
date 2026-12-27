@@ -1,4 +1,4 @@
-.TH EXCON 5 "December 2026" "Excon 1.0.0" "File Formats"
+.TH EXCON 5 "December 2026" "Excon 1.0.1" "File Formats"
 .SH NAME
 excon \- configuration file for excon
 .SH SYNOPSIS
@@ -125,6 +125,45 @@ Must differ from
 .BR copy_key .
 Default:
 .BR v .
+.TP
+.B screensaver=\fIcommand\fP [\fIargs\fP...]
+Optional command launched automatically in an isolated overlay terminal after
+.B screensaver_timeout
+seconds without keyboard or mouse input.
+Arguments are split on ASCII spaces and executed directly via
+.BR execv (3)
+without invoking a shell.
+The primary session (shell, editor, scrollback, alternate screen, and modes)
+stays untouched underneath and is restored immediately on any keypress or
+deliberate mouse movement without leaking the waking key to the active program.
+Default: empty (disabled).
+.TP
+.B screensaver_timeout=\fIduration\fP
+Idle period before starting
+.BR screensaver .
+Accepts
+.B 0
+or
+.B off
+(disabled), plain seconds
+.RB ( 300 ),
+or suffixed/compound durations using
+.BR h ,
+.BR m ,
+and
+.B s
+(for example
+.BR 45s ,
+.BR 5m ,
+.BR 1m30s ,
+.BR 1h ),
+from 5 seconds to 24 hours.
+Requires
+.B screensaver
+to be configured when non-zero.
+Default:
+.B 0
+(disabled).
 .SH EXAMPLE
 .EX
 backend=auto
@@ -137,6 +176,8 @@ repeat_delay_ms=400
 repeat_hz=28
 copy_key=c
 paste_key=v
+screensaver=ssvr --palette prism
+screensaver_timeout=5m
 .EE
 .SH SEE ALSO
 .BR excon (1)

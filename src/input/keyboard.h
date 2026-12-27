@@ -15,6 +15,7 @@ struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, 
                                       mc_switch_vt request, void *ctx);
 void mc_input_free(struct mc_input *input);
 bool mc_input_event(struct mc_input *input, unsigned device, unsigned code, enum mc_action action);
+bool mc_input_absorb(struct mc_input *input, unsigned device, unsigned code, enum mc_action action);
 bool mc_input_vt_switch(struct mc_input *input, unsigned device, unsigned code);
 void mc_input_sync_locks(struct mc_input *input, bool caps, bool num);
 unsigned mc_input_mods(struct mc_input *input);

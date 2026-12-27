@@ -3,6 +3,7 @@
 #include "render/render.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -261,6 +262,68 @@ int main(void)
     mc_frame_free(&fresh);
     mc_font_free(font);
     mc_term_free(t);
+
+    /* Verify font resolution cache (miss -> save -> warm hit byte-identical, plus corrupt/unsafe fallback). */
+    char cache_dir[] = "/tmp/mc-fcache-XXXXXX";
+    CHECK(mkdtemp(cache_dir));
+    char *old_xdg = getenv("XDG_CACHE_HOME");
+    char *saved_xdg = old_xdg ? strdup(old_xdg) : NULL;
+    CHECK(setenv("XDG_CACHE_HOME", cache_dir, 1) == 0);
+
+    struct mc_term *tc = mc_term_new(5, 24, collect, &out);
+    struct mc_frame fc = {0}, cc1 = {0}, cc2 = {0};
+    CHECK(tc);
+    FEED(tc, "Hi " CSI "1mB" CSI "3mI" CSI "0m æøå 界");
+    CHECK(mc_term_frame(tc, &fc));
+    struct mc_font *f_cold = mc_font_open("monospace", 16);
+    CHECK(f_cold);
+    unsigned cw = (unsigned)(mc_font_width(f_cold) * fc.cols);
+    unsigned ch = (unsigned)(mc_font_height(f_cold) * fc.rows);
+    unsigned cpitch = cw * 4;
+    size_t cbytes = (size_t)cpitch * ch;
+    uint32_t *pix1 = calloc(1, cbytes), *pix2 = calloc(1, cbytes);
+    CHECK(pix1 && pix2);
+    CHECK(mc_pixels(f_cold, &fc, &cc1, pix1, cw, ch, cpitch, cbytes));
+    char fcache_file[280], fcache_sub[256];
+    snprintf(fcache_sub, sizeof fcache_sub, "%s/excon", cache_dir);
+    snprintf(fcache_file, sizeof fcache_file, "%s/excon/font-v1", cache_dir);
+    struct stat fst;
+    CHECK(stat(fcache_file, &fst) == 0 && S_ISREG(fst.st_mode) && (fst.st_mode & 0777) == 0600);
+    mc_font_free(f_cold);
+
+    /* Warm cache hit must reproduce identical pixels (including bold, italic, and CJK fallback). */
+    struct mc_font *f_warm = mc_font_open("monospace", 16);
+    CHECK(f_warm && mc_font_width(f_warm) * fc.cols == (int)cw &&
+          mc_font_height(f_warm) * fc.rows == (int)ch);
+    CHECK(mc_pixels(f_warm, &fc, &cc2, pix2, cw, ch, cpitch, cbytes));
+    CHECK(!memcmp(pix1, pix2, cbytes));
+    mc_font_free(f_warm);
+
+    /* Corrupt or world-writable cache file must be rejected cleanly and fall back to Fontconfig. */
+    write_file_bytes(fcache_file, "corrupt", 7);
+    struct mc_font *f_recover = mc_font_open("monospace", 16);
+    CHECK(f_recover);
+    mc_font_free(f_recover);
+    CHECK(chmod(fcache_file, 0666) == 0);
+    struct mc_font *f_unsafe = mc_font_open("monospace", 16);
+    CHECK(f_unsafe);
+    mc_font_free(f_unsafe);
+
+    unlink(fcache_file);
+    rmdir(fcache_sub);
+    rmdir(cache_dir);
+    if (saved_xdg) {
+        setenv("XDG_CACHE_HOME", saved_xdg, 1);
+        free(saved_xdg);
+    } else {
+        unsetenv("XDG_CACHE_HOME");
+    }
+    free(pix1);
+    free(pix2);
+    mc_frame_free(&fc);
+    mc_frame_free(&cc1);
+    mc_frame_free(&cc2);
+    mc_term_free(tc);
 
     test_psf_fonts();
     return 0;

@@ -1,10 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include "check.h"
 #include "input/keyboard.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <pty.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 struct seat {
@@ -228,8 +231,73 @@ static void norwegian(void)
     mc_term_free(t);
 }
 
+static void xkb_cache(void)
+{
+    char dir[] = "/tmp/mc-xkbcache-XXXXXX";
+    CHECK(mkdtemp(dir));
+    char *old_xdg = getenv("XDG_CACHE_HOME");
+    char *saved_xdg = old_xdg ? strdup(old_xdg) : NULL;
+    CHECK(setenv("XDG_CACHE_HOME", dir, 1) == 0);
+
+    struct capture out = {0};
+    struct mc_term *t = mc_term_new(8, 24, collect, &out);
+    CHECK(t);
+
+    /* Cold compile writes 0600 cache file; ordinary keys do not require compose. */
+    struct mc_input *in = mc_input_new(t, "no", NULL, NULL);
+    CHECK(in);
+    tap(in, KEY_A);
+    tap(in, KEY_ENTER);
+    expect_bytes(&out, "a\r");
+    mc_input_free(in);
+
+    char sub[256], file[280];
+    snprintf(sub, sizeof sub, "%s/excon", dir);
+    snprintf(file, sizeof file, "%s/excon/xkb-v1", dir);
+    struct stat st;
+    CHECK(stat(file, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+
+    /* Warm cache hit preserves Norwegian keys and lazy dead-key compose. */
+    in = mc_input_new(t, "no", NULL, NULL);
+    CHECK(in);
+    tap(in, KEY_APOSTROPHE);
+    tap(in, KEY_SEMICOLON);
+    tap(in, KEY_LEFTBRACE);
+    CHECK(mc_input_event(in, 0, KEY_RIGHTALT, MC_PRESS));
+    tap(in, KEY_EQUAL);
+    CHECK(mc_input_event(in, 0, KEY_RIGHTALT, MC_RELEASE));
+    tap(in, KEY_E);
+    expect_bytes(&out, "æøåé");
+    mc_input_free(in);
+
+    /* Corrupt or world-writable cache file falls back cleanly to rule compilation. */
+    int fd = open(file, O_WRONLY | O_TRUNC, 0600);
+    CHECK(fd >= 0 && write(fd, "bad", 3) == 3 && close(fd) == 0);
+    in = mc_input_new(t, "no", NULL, NULL);
+    CHECK(in);
+    tap(in, KEY_A);
+    expect_bytes(&out, "a");
+    mc_input_free(in);
+    CHECK(chmod(file, 0666) == 0);
+    in = mc_input_new(t, "no", NULL, NULL);
+    CHECK(in);
+    mc_input_free(in);
+
+    unlink(file);
+    rmdir(sub);
+    rmdir(dir);
+    if (saved_xdg) {
+        setenv("XDG_CACHE_HOME", saved_xdg, 1);
+        free(saved_xdg);
+    } else {
+        unsetenv("XDG_CACHE_HOME");
+    }
+    mc_term_free(t);
+}
+
 int main(void)
 {
     raw_pty();
     norwegian();
+    xkb_cache();
 }

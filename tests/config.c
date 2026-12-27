@@ -1,5 +1,6 @@
 #include "check.h"
 #include "config/config.h"
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -76,6 +77,39 @@ int main(void)
     unlink(link_path);
     CHECK(mc_terminfo_ok("linux"));
     CHECK(!mc_terminfo_ok("excon-does-not-exist-xyz"));
+    CHECK(!mc_terminfo_ok("../linux"));
+    CHECK(!mc_terminfo_ok(""));
+
+    /* Verify direct terminfo validation across legacy/extended magic, bad files, and TERMINFO. */
+    char ti_dir[] = "/tmp/mc-ti-XXXXXX";
+    CHECK(mkdtemp(ti_dir));
+    char ti_sub[128], ti_file[160];
+    snprintf(ti_sub, sizeof ti_sub, "%s/z", ti_dir);
+    CHECK(mkdir(ti_sub, 0700) == 0);
+    snprintf(ti_file, sizeof ti_file, "%s/ztest", ti_sub);
+    unsigned char hdr[12] = {0x1a, 0x01};
+    int tfd = open(ti_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(tfd >= 0 && write(tfd, hdr, sizeof hdr) == (ssize_t)sizeof hdr && close(tfd) == 0);
+    CHECK(setenv("TERMINFO", ti_dir, 1) == 0);
+    CHECK(mc_terminfo_ok("ztest"));
+    CHECK(mc_terminfo_ok("linux")); /* falls through to system dirs when absent from TERMINFO */
+    /* Extended 32-bit terminfo magic (0x021e). */
+    hdr[0] = 0x1e;
+    hdr[1] = 0x02;
+    tfd = open(ti_file, O_WRONLY | O_TRUNC, 0600);
+    CHECK(tfd >= 0 && write(tfd, hdr, sizeof hdr) == (ssize_t)sizeof hdr && close(tfd) == 0);
+    CHECK(mc_terminfo_ok("ztest"));
+    /* Corrupt magic must be rejected. */
+    hdr[0] = 0xde;
+    hdr[1] = 0xad;
+    tfd = open(ti_file, O_WRONLY | O_TRUNC, 0600);
+    CHECK(tfd >= 0 && write(tfd, hdr, sizeof hdr) == (ssize_t)sizeof hdr && close(tfd) == 0);
+    CHECK(!mc_terminfo_ok("ztest"));
+    unsetenv("TERMINFO");
+    unlink(ti_file);
+    rmdir(ti_sub);
+    rmdir(ti_dir);
+
     close(fd);
     unlink(name);
     return 0;

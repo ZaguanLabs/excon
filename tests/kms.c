@@ -158,11 +158,11 @@ int drmModeSetCrtc(int fd, uint32_t crtc, uint32_t fb, uint32_t x, uint32_t y, u
     CHECK(!revoked && fd == device && crtc == 10 && *ids == 7 && count == 1);
     CHECK(mode->hdisplay == 64 && mode->vdisplay == 64);
     if (fb == 99) {
-        CHECK(x == 2 && y == 4 && fbs == 2);
+        CHECK(x == 2 && y == 4 && fbs >= 1 && fbs <= 2);
         restored++;
         return fault == RESTORE ? -1 : 0;
     }
-    CHECK(fb == 21 && x == 0 && y == 0 && fbs == 2);
+    CHECK(fb == 21 && x == 0 && y == 0 && fbs >= 1 && fbs <= 2);
     return fault == SET ? -1 : 0;
 }
 
@@ -220,6 +220,26 @@ int main(void)
             CHECK(!handles && !fbs);
         CHECK(kms.fd == -1 && !kms.pending && !kms.shown);
     }
+    /* Verify split mode probe, single-buffer first present, guard on missing backbuffer,
+     * and clean partial unwind when buffer 1 is never allocated. */
+    fault = OK;
+    revoked = false;
+    handles = 0;
+    fbs = 0;
+    restored = 0;
+    {
+        struct mc_kms kms;
+        CHECK(mc_kms_probe_mode(&kms, device, false));
+        CHECK(!handles && !fbs && kms.mode.hdisplay == 64 && kms.mode.vdisplay == 64);
+        CHECK(mc_kms_alloc_buffer(&kms, 0));
+        CHECK(handles == 1 && fbs == 1);
+        CHECK(mc_kms_present(&kms));
+        CHECK(kms.shown && !kms.pending && kms.next == 1);
+        CHECK(!mc_kms_present(&kms)); /* backbuffer not allocated yet */
+        CHECK(mc_kms_stop(&kms, true));
+        CHECK(restored == 1 && !handles && !fbs && kms.fd == -1 && !kms.shown);
+    }
+
     CHECK(fclose(file) == 0);
     return 0;
 }

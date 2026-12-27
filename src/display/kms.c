@@ -70,15 +70,23 @@ static bool prepare(struct mc_kms *kms, unsigned i)
     return !drmModeAddFB2(fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &b->fb, 0);
 }
 
-bool mc_kms_prepare_mode(struct mc_kms *kms, int fd, bool max_refresh)
+bool mc_kms_probe_mode(struct mc_kms *kms, int fd, bool max_refresh)
 {
     *kms = (struct mc_kms){.fd = fd};
     uint64_t dumb = 0;
-    if (drmIsMaster(fd) != 1 || drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &dumb) || !dumb ||
-        !current_output(kms, max_refresh) || !prepare(kms, 0) || !prepare(kms, 1))
-        return false;
+    return drmIsMaster(fd) == 1 && !drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &dumb) && dumb &&
+           current_output(kms, max_refresh);
+}
 
-    return true;
+bool mc_kms_alloc_buffer(struct mc_kms *kms, unsigned i)
+{
+    return i < 2 && kms->connector && !kms->buffers[i].handle && prepare(kms, i);
+}
+
+bool mc_kms_prepare_mode(struct mc_kms *kms, int fd, bool max_refresh)
+{
+    return mc_kms_probe_mode(kms, fd, max_refresh) && mc_kms_alloc_buffer(kms, 0) &&
+           mc_kms_alloc_buffer(kms, 1);
 }
 
 bool mc_kms_prepare(struct mc_kms *kms, int fd)
@@ -88,7 +96,7 @@ bool mc_kms_prepare(struct mc_kms *kms, int fd)
 
 bool mc_kms_present(struct mc_kms *kms)
 {
-    if (kms->pending)
+    if (kms->pending || !kms->buffers[kms->next].fb)
         return false;
     uint32_t fb = kms->buffers[kms->next].fb;
     if (!kms->shown) {

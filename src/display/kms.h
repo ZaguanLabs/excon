@@ -22,6 +22,8 @@ struct mc_kms {
 };
 
 /* The seat owns the FD. Call stop even after a partial start, then release the FD. */
+bool mc_kms_probe_mode(struct mc_kms *kms, int fd, bool max_refresh);
+bool mc_kms_alloc_buffer(struct mc_kms *kms, unsigned index);
 bool mc_kms_prepare(struct mc_kms *kms, int fd);
 bool mc_kms_prepare_mode(struct mc_kms *kms, int fd, bool max_refresh);
 bool mc_kms_present(struct mc_kms *kms);

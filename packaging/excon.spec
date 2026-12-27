@@ -1,7 +1,7 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.0.1
+Version:        1.0.2
 Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
@@ -86,6 +86,13 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Sun Dec 27 2026 Excon Builders <builder@localhost> 1.0.2-1
+- Pipeline startup: probe DRM mode and exact geometry first, spawn child PTY early in parallel with buffer and input setup, and coalesce initial output into Frame #1 with zero blank-screen flash
+- Allocate DRM backbuffer after Frame #1 and paint existing terminal content first on VT-switch resume
+- Add validated per-user font resolution and compiled XKB keymap caches, lazy Fontconfig fallback sorting, single-pass FcFontList style discovery, and lazy XKB compose loading
+- Filter udev input enumeration by keyboard/mouse/touchpad properties and validate compiled terminfo headers directly without linking libtinfo into excon
+- Add launch-stage timing breakdown to --profile and unit tests for caches, split KMS allocation, and direct terminfo lookup
+
 * Sun Dec 27 2026 Excon Builders <builder@localhost> 1.0.1-1
 - Add optional idle screensaver overlay mode (screensaver and screensaver_timeout config keys)
 - Run screensaver in an isolated overlay terminal and absorb wake input cleanly without leaking keys

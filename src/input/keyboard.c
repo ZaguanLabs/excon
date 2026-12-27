@@ -1,11 +1,18 @@
+#define _POSIX_C_SOURCE 200809L
 #include "input/keyboard.h"
 #include "term/keyboard.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <locale.h>
 #include <malloc.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon.h>
 
@@ -19,7 +26,7 @@ struct mc_input {
     struct xkb_compose_state *compose;
     xkb_mod_mask_t mod_bits[6];
     unsigned cached_mods;
-    bool composing;
+    bool composing, compose_tried;
     uint8_t down[MC_INPUT_SLOTS][(KEY_CNT + 3) / 4];
     uint8_t count[KEY_CNT];
     mc_switch_vt request;
@@ -40,7 +47,8 @@ static inline void key_set(struct mc_input *in, unsigned dev, unsigned code, uin
 
 static void reset_compose(struct mc_input *in)
 {
-    xkb_compose_state_reset(in->compose);
+    if (in->compose)
+        xkb_compose_state_reset(in->compose);
     in->composing = false;
 }
 
@@ -85,6 +93,230 @@ static struct xkb_compose_table *open_compose(struct xkb_context *ctx)
     return NULL;
 }
 
+static bool ensure_compose(struct mc_input *in)
+{
+    if (in->compose)
+        return true;
+    if (in->compose_tried)
+        return false;
+    in->compose_tried = true;
+    struct xkb_compose_table *table = open_compose(in->ctx);
+    if (!table)
+        return false;
+    in->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
+    xkb_compose_table_unref(table);
+    return in->compose != NULL;
+}
+
+static bool is_compose_lead(xkb_keysym_t sym)
+{
+    return sym == XKB_KEY_Multi_key || (sym >= 0xfe50 && sym <= 0xfeff) || sym >= 0x01000000;
+}
+
+enum {
+    XKB_CACHE_MAGIC = 0x45584b31u,
+    XKB_CACHE_STAMPS = 5,
+    XKB_CACHE_MAX_BYTES = 262144,
+};
+
+struct xkb_stamp {
+    uint8_t present;
+    uint8_t pad[7];
+    uint64_t dev, ino;
+    int64_t mtime_sec, mtime_nsec;
+    int64_t ctime_sec, ctime_nsec;
+};
+
+struct xkb_cache_hdr {
+    uint32_t magic;
+    uint32_t text_len;
+    char layout[32];
+    char variant[32];
+    struct xkb_stamp stamps[XKB_CACHE_STAMPS];
+};
+
+static void xkb_fill_stamp(struct xkb_stamp *out, const char *path)
+{
+    *out = (struct xkb_stamp){0};
+    if (!path || *path != '/')
+        return;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return;
+    out->present = 1;
+    out->dev = (uint64_t)st.st_dev;
+    out->ino = (uint64_t)st.st_ino;
+    out->mtime_sec = (int64_t)st.st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    out->ctime_sec = (int64_t)st.st_ctim.tv_sec;
+    out->ctime_nsec = (int64_t)st.st_ctim.tv_nsec;
+}
+
+static bool xkb_cache_enabled(const char *layout, const char *variant)
+{
+    const char *r = getenv("XKB_CONFIG_ROOT"), *e = getenv("XKB_CONFIG_EXTRA_PATH");
+    if ((r && *r) || (e && *e) || !layout || !*layout || strlen(layout) >= 32 ||
+        strchr(layout, '/') || !strcmp(layout, ".") || !strcmp(layout, ".."))
+        return false;
+    return !variant || strlen(variant) < 32;
+}
+
+static bool xkb_cache_paths(char root[PATH_MAX], char dir[PATH_MAX], char file[PATH_MAX])
+{
+    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    int n;
+    if (xdg && *xdg == '/')
+        n = snprintf(root, PATH_MAX, "%s", xdg);
+    else if (home && *home == '/')
+        n = snprintf(root, PATH_MAX, "%s/.cache", home);
+    else
+        return false;
+    if (n <= 0 || (size_t)n >= PATH_MAX)
+        return false;
+    n = snprintf(dir, PATH_MAX, "%s/excon", root);
+    if (n <= 0 || (size_t)n >= PATH_MAX)
+        return false;
+    n = snprintf(file, PATH_MAX, "%s/xkb-v1", dir);
+    return n > 0 && (size_t)n < PATH_MAX;
+}
+
+static void collect_xkb_stamps(struct xkb_stamp stamps[XKB_CACHE_STAMPS], const char *layout)
+{
+    xkb_fill_stamp(&stamps[0], "/usr/share/X11/xkb/rules/evdev");
+    char p[PATH_MAX];
+    int n = snprintf(p, sizeof p, "/usr/share/X11/xkb/symbols/%s", layout);
+    if (n > 0 && (size_t)n < sizeof p)
+        xkb_fill_stamp(&stamps[1], p);
+    else
+        stamps[1] = (struct xkb_stamp){0};
+    xkb_fill_stamp(&stamps[2], "/etc/xkb");
+    const char *xcfg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    if (xcfg && *xcfg == '/' && (n = snprintf(p, sizeof p, "%s/xkb", xcfg)) > 0 &&
+        (size_t)n < sizeof p)
+        xkb_fill_stamp(&stamps[3], p);
+    else if (home && *home == '/' && (n = snprintf(p, sizeof p, "%s/.config/xkb", home)) > 0 &&
+             (size_t)n < sizeof p)
+        xkb_fill_stamp(&stamps[3], p);
+    else
+        stamps[3] = (struct xkb_stamp){0};
+    if (home && *home == '/' && (n = snprintf(p, sizeof p, "%s/.xkb", home)) > 0 &&
+        (size_t)n < sizeof p)
+        xkb_fill_stamp(&stamps[4], p);
+    else
+        stamps[4] = (struct xkb_stamp){0};
+}
+
+static struct xkb_keymap *xkb_cache_load(struct xkb_context *ctx, const char *layout,
+                                         const char *variant)
+{
+    if (!xkb_cache_enabled(layout, variant))
+        return NULL;
+    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX];
+    if (!xkb_cache_paths(root, dir, path))
+        return NULL;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        (st.st_mode & 0002) || st.st_size <= (off_t)sizeof(struct xkb_cache_hdr) ||
+        st.st_size > XKB_CACHE_MAX_BYTES) {
+        close(fd);
+        return NULL;
+    }
+    size_t total = (size_t)st.st_size;
+    char *buf = malloc(total);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t got = 0;
+    while (got < total) {
+        ssize_t r = read(fd, buf + got, total - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != total) {
+        free(buf);
+        return NULL;
+    }
+    struct xkb_cache_hdr hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    struct xkb_stamp cur[XKB_CACHE_STAMPS];
+    collect_xkb_stamps(cur, layout);
+    const char *v = variant ? variant : "";
+    bool valid = hdr.magic == XKB_CACHE_MAGIC && hdr.layout[sizeof hdr.layout - 1] == '\0' &&
+                 hdr.variant[sizeof hdr.variant - 1] == '\0' && !strcmp(hdr.layout, layout) &&
+                 !strcmp(hdr.variant, v) && !memcmp(hdr.stamps, cur, sizeof cur) &&
+                 hdr.text_len > 0 && sizeof hdr + hdr.text_len == total;
+    struct xkb_keymap *map = NULL;
+    if (valid)
+        map = xkb_keymap_new_from_buffer(ctx, buf + sizeof hdr, hdr.text_len,
+                                         XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    free(buf);
+    return map;
+}
+
+static void xkb_cache_save(struct xkb_keymap *map, const char *layout, const char *variant)
+{
+    if (!xkb_cache_enabled(layout, variant))
+        return;
+    char root[PATH_MAX], dir[PATH_MAX], final_path[PATH_MAX];
+    if (!xkb_cache_paths(root, dir, final_path))
+        return;
+    (void)mkdir(root, 0700);
+    (void)mkdir(dir, 0700);
+    struct stat dst;
+    if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != getuid())
+        return;
+
+    char *text = xkb_keymap_get_as_string(map, XKB_KEYMAP_FORMAT_TEXT_V1);
+    if (!text)
+        return;
+    size_t tlen = strlen(text);
+    if (!tlen || sizeof(struct xkb_cache_hdr) + tlen > XKB_CACHE_MAX_BYTES) {
+        free(text);
+        return;
+    }
+    struct xkb_cache_hdr hdr = {.magic = XKB_CACHE_MAGIC, .text_len = (uint32_t)tlen};
+    snprintf(hdr.layout, sizeof hdr.layout, "%s", layout);
+    if (variant)
+        snprintf(hdr.variant, sizeof hdr.variant, "%s", variant);
+    collect_xkb_stamps(hdr.stamps, layout);
+
+    static unsigned seq = 0;
+    char tmp_path[PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof tmp_path, "%s/xkb-v1.%ld.%u", dir, (long)getpid(), ++seq);
+    if (tn > 0 && (size_t)tn < sizeof tmp_path) {
+        int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            const uint8_t *parts[2] = {(const uint8_t *)&hdr, (const uint8_t *)text};
+            size_t lens[2] = {sizeof hdr, tlen};
+            bool ok = true;
+            for (int p = 0; p < 2 && ok; p++) {
+                size_t done = 0;
+                while (done < lens[p]) {
+                    ssize_t w = write(fd, parts[p] + done, lens[p] - done);
+                    if (w < 0 && errno == EINTR)
+                        continue;
+                    if (w <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    done += (size_t)w;
+                }
+            }
+            if (close(fd) != 0 || !ok || rename(tmp_path, final_path) != 0)
+                unlink(tmp_path);
+        }
+    }
+    free(text);
+}
+
 struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, const char *variant,
                                       mc_switch_vt request, void *ctx)
 {
@@ -97,11 +329,15 @@ struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, 
     in->ctx = xkb_context_new(XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
     if (!in->ctx)
         goto fail;
-    struct xkb_rule_names names = {.layout = layout,
-                                   .variant = variant && *variant ? variant : NULL};
-    in->map = xkb_keymap_new_from_names(in->ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (!in->map)
-        goto fail;
+    const char *var = variant && *variant ? variant : NULL;
+    in->map = xkb_cache_load(in->ctx, layout, var);
+    if (!in->map) {
+        struct xkb_rule_names names = {.layout = layout, .variant = var};
+        in->map = xkb_keymap_new_from_names(in->ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+        if (!in->map)
+            goto fail;
+        xkb_cache_save(in->map, layout, var);
+    }
     static const char *const mod_names[6] = {
         XKB_MOD_NAME_SHIFT, XKB_MOD_NAME_ALT,  XKB_MOD_NAME_CTRL,
         XKB_MOD_NAME_LOGO,  XKB_MOD_NAME_CAPS, XKB_MOD_NAME_NUM,
@@ -110,12 +346,7 @@ struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, 
         xkb_mod_index_t idx = xkb_keymap_mod_get_index(in->map, mod_names[i]);
         in->mod_bits[i] = idx != XKB_MOD_INVALID ? ((xkb_mod_mask_t)1u << idx) : 0;
     }
-    struct xkb_compose_table *table = open_compose(in->ctx);
-    if (!table)
-        goto fail;
-    in->compose = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
-    xkb_compose_table_unref(table);
-    if (in->compose && mc_input_reset(in)) {
+    if (mc_input_reset(in)) {
         malloc_trim(0);
         return in;
     }
@@ -253,7 +484,7 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
     char text[64];
     int len = xkb_state_key_get_utf8(in->state, key, text, sizeof text);
     if (action != MC_RELEASE && !(kmods & (MC_CTRL | MC_ALT | MC_SUPER)) &&
-        !(flags & MC_ALL_KEYS) && (in->composing || sym >= 0x1000) &&
+        !(flags & MC_ALL_KEYS) && (in->composing || is_compose_lead(sym)) && ensure_compose(in) &&
         xkb_compose_state_feed(in->compose, sym) == XKB_COMPOSE_FEED_ACCEPTED) {
         switch (xkb_compose_state_get_status(in->compose)) {
         case XKB_COMPOSE_COMPOSING:

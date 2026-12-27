@@ -1,4 +1,4 @@
-project('excon', 'c', version: '1.0.1', meson_version: '>=1.3.0',
+project('excon', 'c', version: '1.0.2', meson_version: '>=1.3.0',
         default_options: ['c_std=c17', 'warning_level=3', 'werror=true', 'b_pie=true'])
 
 cc = meson.get_compiler('c')
@@ -71,9 +71,8 @@ endforeach
 pty_deps = cc.has_function('forkpty', prefix: '#include <pty.h>') ? [] : [cc.find_library('util')]
 pty = static_library('mc-pty', 'src/pty/pty.c', include_directories: inc, dependencies: pty_deps)
 config_lib = static_library('mc-config', 'src/config/config.c', 'src/config/terminfo.c',
-    include_directories: inc, dependencies: ncurses)
-config_dep = declare_dependency(link_with: config_lib, include_directories: inc,
-                                dependencies: ncurses)
+    include_directories: inc)
+config_dep = declare_dependency(link_with: config_lib, include_directories: inc)
 fontdeps = [dependency('fontconfig'), dependency('freetype2'), dependency('harfbuzz'), utf8,
             dependency('zlib')]
 renderer = static_library('mc-render', 'src/render/font.c', 'src/render/console.c',

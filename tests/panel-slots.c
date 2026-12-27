@@ -94,6 +94,13 @@ int udev_enumerate_add_match_sysname(struct udev_enumerate *e, const char *s)
     (void)s;
     return 0;
 }
+int udev_enumerate_add_match_property(struct udev_enumerate *e, const char *p, const char *v)
+{
+    (void)e;
+    (void)p;
+    (void)v;
+    return 0;
+}
 int udev_enumerate_scan_devices(struct udev_enumerate *e)
 {
     (void)e;

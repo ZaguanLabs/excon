@@ -89,7 +89,8 @@ struct mc_font {
     int fb_count;
     hb_buffer_t *hb_buf;
     int loaded, pixels, ft_pixels, w, h, baseline, scale;
-    bool has_psf, ft_tried, any_gsub, any_gsub_latin;
+    bool has_psf, ft_tried, fb_loaded, any_gsub, any_gsub_latin;
+    char family[128];
     struct psf psf;
     struct glyph *cache;
     int16_t ascii_slot[4][96]; /* direct glyph cache slot for ASCII 0x20..0x7f per style */
@@ -547,13 +548,15 @@ static void ensure_harfbuzz(struct mc_font *f, int fid)
         f->any_gsub = true;
 }
 
-static FcPattern *fc_make_pat(FcConfig *cfg, const FcChar8 *family, int style)
+static FcPattern *fc_make_pat(FcConfig *cfg, const FcChar8 *family, int style, bool scalable_only)
 {
     FcPattern *pat = FcPatternCreate();
     if (!pat)
         return NULL;
     FcPatternAddString(pat, FC_FAMILY, family);
     FcPatternAddInteger(pat, FC_SPACING, FC_MONO);
+    if (scalable_only)
+        FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
     if (style >= 0) {
         FcPatternAddInteger(pat, FC_WEIGHT, (style & 1) ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
         FcPatternAddInteger(pat, FC_SLANT, (style & 2) ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
@@ -576,6 +579,13 @@ static int fc_int(FcPattern *pat, const char *obj, int def)
     return v;
 }
 
+static bool same_dir_path(const char *a, size_t a_dir_len, const char *b)
+{
+    const char *slash = strrchr(b, '/');
+    size_t b_dir_len = slash ? (size_t)(slash - b) : 0;
+    return a_dir_len == b_dir_len && !memcmp(a, b, a_dir_len);
+}
+
 static void record_style_specs(struct mc_font *f, FcConfig *cfg, FcPattern *base)
 {
     for (int s = 1; s < 4; s++) {
@@ -587,49 +597,97 @@ static void record_style_specs(struct mc_font *f, FcConfig *cfg, FcPattern *base
     if (!base_family || !base_file)
         return;
     int base_idx = fc_int(base, FC_INDEX, 0);
+    const char *slash = strrchr(base_file, '/');
+    size_t base_dir_len = slash ? (size_t)(slash - base_file) : 0;
+
+    FcPattern *lpat = FcPatternCreate();
+    FcObjectSet *os = FcObjectSetBuild(FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)0);
+    if (!lpat || !os) {
+        if (lpat)
+            FcPatternDestroy(lpat);
+        if (os)
+            FcObjectSetDestroy(os);
+        return;
+    }
+    FcPatternAddString(lpat, FC_FAMILY, (const FcChar8 *)base_family);
+    FcPatternAddBool(lpat, FC_SCALABLE, FcTrue);
+    FcFontSet *list = FcFontList(cfg, lpat, os);
+    FcObjectSetDestroy(os);
+    FcPatternDestroy(lpat);
+    if (!list)
+        return;
 
     for (int s = 1; s < 4; s++) {
-        FcPattern *pat = fc_make_pat(cfg, (const FcChar8 *)base_family, s);
-        if (!pat)
-            continue;
-        FcResult res;
-        FcPattern *match = FcFontMatch(cfg, pat, &res);
-        FcPatternDestroy(pat);
-        if (!match)
-            continue;
-        const char *mfam = fc_str(match, FC_FAMILY);
-        const char *mfile = fc_str(match, FC_FILE);
-        int midx = fc_int(match, FC_INDEX, 0);
-        int mweight = fc_int(match, FC_WEIGHT, FC_WEIGHT_REGULAR);
-        int mslant = fc_int(match, FC_SLANT, FC_SLANT_ROMAN);
-        if (mfam && !strcasecmp(mfam, base_family) && mfile &&
-            (strcmp(mfile, base_file) != 0 || midx != base_idx)) {
-            char *dup = strdup(mfile);
+        bool want_bold = (s & 1) != 0;
+        bool want_italic = (s & 2) != 0;
+        const char *best_file = NULL;
+        int best_idx = 0, best_weight = FC_WEIGHT_REGULAR, best_slant = FC_SLANT_ROMAN;
+        int best_score = INT_MAX;
+        for (int i = 0; i < list->nfont; i++) {
+            const char *mfile = fc_str(list->fonts[i], FC_FILE);
+            if (!mfile)
+                continue;
+            int midx = fc_int(list->fonts[i], FC_INDEX, 0);
+            if (!strcmp(mfile, base_file) && midx == base_idx)
+                continue;
+            int mw = fc_int(list->fonts[i], FC_WEIGHT, FC_WEIGHT_REGULAR);
+            int msl = fc_int(list->fonts[i], FC_SLANT, FC_SLANT_ROMAN);
+            bool is_bold = mw >= FC_WEIGHT_SEMIBOLD;
+            bool is_italic = msl != FC_SLANT_ROMAN;
+            if (want_bold && !want_italic && (!is_bold || is_italic))
+                continue;
+            if (!want_bold && want_italic && (is_bold || !is_italic))
+                continue;
+            if (want_bold && want_italic && !is_bold && !is_italic)
+                continue;
+            int target_w = want_bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR;
+            int wdiff = mw > target_w ? mw - target_w : target_w - mw;
+            int score = wdiff * 4;
+            if (want_bold && !is_bold)
+                score += 10000;
+            if (want_italic && !is_italic)
+                score += 10000;
+            if (!same_dir_path(base_file, base_dir_len, mfile))
+                score += 1;
+            if (score < best_score) {
+                best_score = score;
+                best_file = mfile;
+                best_idx = midx;
+                best_weight = mw;
+                best_slant = msl;
+            }
+        }
+        if (best_file) {
+            char *dup = strdup(best_file);
             if (dup) {
                 f->styles[s].path = dup;
-                f->styles[s].index = midx;
+                f->styles[s].index = best_idx;
                 f->styles[s].face_id = -1; /* lazy open */
                 uint8_t synth = 0;
-                if ((s & 1) && mweight < FC_WEIGHT_SEMIBOLD)
+                if (want_bold && best_weight < FC_WEIGHT_SEMIBOLD)
                     synth |= 1u;
-                if ((s & 2) && mslant == FC_SLANT_ROMAN)
+                if (want_italic && best_slant == FC_SLANT_ROMAN)
                     synth |= 2u;
                 f->styles[s].synth = synth;
             }
         }
-        FcPatternDestroy(match);
     }
+    FcFontSetDestroy(list);
 }
 
-static void record_fallbacks(struct mc_font *f, FcFontSet *set, int primary_i)
+static void record_fallbacks(struct mc_font *f, FcFontSet *set, const char *primary_file,
+                             int primary_idx)
 {
-    if (!set || set->nfont <= 1)
+    if (!set || set->nfont <= 0)
         return;
     size_t str_bytes = 0;
     int count = 0;
     for (int i = 0; i < set->nfont; i++) {
-        const char *file = i == primary_i ? NULL : fc_str(set->fonts[i], FC_FILE);
+        const char *file = fc_str(set->fonts[i], FC_FILE);
         if (!file)
+            continue;
+        if (primary_file && !strcmp(file, primary_file) &&
+            fc_int(set->fonts[i], FC_INDEX, 0) == primary_idx)
             continue;
         str_bytes += strlen(file) + 1;
         count++;
@@ -646,14 +704,17 @@ static void record_fallbacks(struct mc_font *f, FcFontSet *set, int primary_i)
     size_t off = 0;
     int k = 0;
     for (int i = 0; i < set->nfont; i++) {
-        const char *file = i == primary_i ? NULL : fc_str(set->fonts[i], FC_FILE);
+        const char *file = fc_str(set->fonts[i], FC_FILE);
         if (!file)
+            continue;
+        int idx = fc_int(set->fonts[i], FC_INDEX, 0);
+        if (primary_file && !strcmp(file, primary_file) && idx == primary_idx)
             continue;
         size_t len = strlen(file) + 1;
         memcpy(strs + off, file, len);
         struct fb_font *fb = &fbs[k++];
         fb->path_off = (uint32_t)off;
-        fb->index = fc_int(set->fonts[i], FC_INDEX, 0);
+        fb->index = idx;
         fb->face_id = -1;
         off += len;
 
@@ -680,51 +741,475 @@ static void record_fallbacks(struct mc_font *f, FcFontSet *set, int primary_i)
     f->fb_count = k;
 }
 
+enum {
+    FONT_CACHE_MAGIC = 0x45464331u,
+    FONT_CACHE_STAMPS = 9,
+    FONT_CACHE_MAX_BYTES = 65536,
+    FONT_CACHE_MAX_FBS = 256,
+};
+
+struct stat_stamp {
+    uint8_t present;
+    uint8_t pad[7];
+    uint64_t dev, ino;
+    int64_t mtime_sec, mtime_nsec;
+    int64_t ctime_sec, ctime_nsec;
+};
+
+struct font_cache_style {
+    uint32_t path_off;
+    int32_t index;
+    uint8_t synth;
+    uint8_t pad[3];
+};
+
+struct font_cache_fb {
+    uint32_t path_off;
+    int32_t index;
+    uint8_t has_astral;
+    uint8_t pad[3];
+    uint64_t bmp_pages[4];
+};
+
+struct font_cache_hdr {
+    uint32_t magic;
+    uint32_t str_bytes;
+    uint32_t fb_count;
+    uint8_t fb_cached;
+    uint8_t pad[3];
+    char family[128];
+    struct stat_stamp stamps[FONT_CACHE_STAMPS];
+    struct font_cache_style styles[4];
+};
+
+static void fill_stamp(struct stat_stamp *out, const char *path)
+{
+    *out = (struct stat_stamp){0};
+    if (!path || *path != '/')
+        return;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return;
+    out->present = 1;
+    out->dev = (uint64_t)st.st_dev;
+    out->ino = (uint64_t)st.st_ino;
+    out->mtime_sec = (int64_t)st.st_mtim.tv_sec;
+    out->mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+    out->ctime_sec = (int64_t)st.st_ctim.tv_sec;
+    out->ctime_nsec = (int64_t)st.st_ctim.tv_nsec;
+}
+
+static bool font_cache_enabled(void)
+{
+    const char *f = getenv("FONTCONFIG_FILE"), *p = getenv("FONTCONFIG_PATH");
+    return (!f || !*f) && (!p || !*p);
+}
+
+static bool font_cache_paths(char root[PATH_MAX], char dir[PATH_MAX], char file[PATH_MAX])
+{
+    const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+    int n;
+    if (xdg && *xdg == '/')
+        n = snprintf(root, PATH_MAX, "%s", xdg);
+    else if (home && *home == '/')
+        n = snprintf(root, PATH_MAX, "%s/.cache", home);
+    else
+        return false;
+    if (n <= 0 || (size_t)n >= PATH_MAX)
+        return false;
+    n = snprintf(dir, PATH_MAX, "%s/excon", root);
+    if (n <= 0 || (size_t)n >= PATH_MAX)
+        return false;
+    n = snprintf(file, PATH_MAX, "%s/font-v1", dir);
+    return n > 0 && (size_t)n < PATH_MAX;
+}
+
+static void collect_fc_stamps(struct stat_stamp stamps[FONT_CACHE_STAMPS])
+{
+    static const char *const sys_paths[5] = {
+        "/etc/fonts/fonts.conf", "/etc/fonts/conf.d",     "/var/cache/fontconfig",
+        "/usr/share/fonts",      "/usr/local/share/fonts",
+    };
+    for (int i = 0; i < 5; i++)
+        fill_stamp(&stamps[i], sys_paths[i]);
+    const char *home = getenv("HOME");
+    const char *xcfg = getenv("XDG_CONFIG_HOME");
+    const char *xcache = getenv("XDG_CACHE_HOME");
+    const char *xdata = getenv("XDG_DATA_HOME");
+    char p[PATH_MAX];
+    int n;
+    if (xcfg && *xcfg == '/' && (n = snprintf(p, sizeof p, "%s/fontconfig", xcfg)) > 0 &&
+        (size_t)n < sizeof p)
+        fill_stamp(&stamps[5], p);
+    else if (home && *home == '/' &&
+             (n = snprintf(p, sizeof p, "%s/.config/fontconfig", home)) > 0 && (size_t)n < sizeof p)
+        fill_stamp(&stamps[5], p);
+    else
+        stamps[5] = (struct stat_stamp){0};
+
+    if (xcache && *xcache == '/' && (n = snprintf(p, sizeof p, "%s/fontconfig", xcache)) > 0 &&
+        (size_t)n < sizeof p)
+        fill_stamp(&stamps[6], p);
+    else if (home && *home == '/' &&
+             (n = snprintf(p, sizeof p, "%s/.cache/fontconfig", home)) > 0 && (size_t)n < sizeof p)
+        fill_stamp(&stamps[6], p);
+    else
+        stamps[6] = (struct stat_stamp){0};
+
+    if (xdata && *xdata == '/' && (n = snprintf(p, sizeof p, "%s/fonts", xdata)) > 0 &&
+        (size_t)n < sizeof p)
+        fill_stamp(&stamps[7], p);
+    else if (home && *home == '/' &&
+             (n = snprintf(p, sizeof p, "%s/.local/share/fonts", home)) > 0 && (size_t)n < sizeof p)
+        fill_stamp(&stamps[7], p);
+    else
+        stamps[7] = (struct stat_stamp){0};
+
+    if (home && *home == '/' && (n = snprintf(p, sizeof p, "%s/.fonts", home)) > 0 &&
+        (size_t)n < sizeof p)
+        fill_stamp(&stamps[8], p);
+    else
+        stamps[8] = (struct stat_stamp){0};
+}
+
+static bool font_cache_load(struct mc_font *f, const char *family, bool want_styles)
+{
+    if (!font_cache_enabled() || strlen(family) >= sizeof((struct font_cache_hdr *)0)->family)
+        return false;
+    char root[PATH_MAX], dir[PATH_MAX], path[PATH_MAX];
+    if (!font_cache_paths(root, dir, path))
+        return false;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        (st.st_mode & 0002) || st.st_size < (off_t)sizeof(struct font_cache_hdr) ||
+        st.st_size > FONT_CACHE_MAX_BYTES) {
+        close(fd);
+        return false;
+    }
+    size_t total = (size_t)st.st_size;
+    uint8_t *buf = malloc(total);
+    if (!buf) {
+        close(fd);
+        return false;
+    }
+    size_t got = 0;
+    while (got < total) {
+        ssize_t n = read(fd, buf + got, total - got);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != total) {
+        free(buf);
+        return false;
+    }
+    struct font_cache_hdr hdr;
+    memcpy(&hdr, buf, sizeof hdr);
+    struct stat_stamp cur[FONT_CACHE_STAMPS];
+    collect_fc_stamps(cur);
+    bool valid = hdr.magic == FONT_CACHE_MAGIC && hdr.family[sizeof hdr.family - 1] == '\0' &&
+                 !strcmp(hdr.family, family) && !memcmp(hdr.stamps, cur, sizeof cur) &&
+                 hdr.fb_count <= FONT_CACHE_MAX_FBS;
+    size_t fbs_bytes = (size_t)hdr.fb_count * sizeof(struct font_cache_fb);
+    if (!valid || sizeof hdr + fbs_bytes + hdr.str_bytes != total || !hdr.str_bytes) {
+        free(buf);
+        return false;
+    }
+    const char *strtab = (const char *)(buf + sizeof hdr + fbs_bytes);
+    if (strtab[hdr.str_bytes - 1] != '\0' || hdr.styles[0].path_off >= hdr.str_bytes ||
+        hdr.styles[0].index < 0 || strtab[hdr.styles[0].path_off] != '/') {
+        free(buf);
+        return false;
+    }
+    const char *primary_path = strtab + hdr.styles[0].path_off;
+    FT_Face face = open_ft_file(f, primary_path, hdr.styles[0].index);
+    if (!face) {
+        free(buf);
+        return false;
+    }
+    if (register_face(f, face) != 0) {
+        free(buf);
+        return false;
+    }
+    f->styles[0] = (struct style_spec){
+        .path = strdup(primary_path), .index = hdr.styles[0].index, .face_id = 0, .synth = 0};
+    if (want_styles) {
+        for (int s = 1; s < 4; s++) {
+            uint32_t off = hdr.styles[s].path_off;
+            if (off < hdr.str_bytes && hdr.styles[s].index >= 0 && strtab[off] == '/') {
+                char *dup = strdup(strtab + off);
+                if (dup) {
+                    f->styles[s].path = dup;
+                    f->styles[s].index = hdr.styles[s].index;
+                    f->styles[s].face_id = -1;
+                    f->styles[s].synth = hdr.styles[s].synth & 3u;
+                }
+            }
+        }
+    }
+    if (hdr.fb_cached) {
+        f->fb_loaded = true;
+        if (hdr.fb_count > 0) {
+            size_t fb_str_bytes = 0;
+            bool fbs_ok = true;
+            const uint8_t *fb_raw = buf + sizeof hdr;
+            for (uint32_t i = 0; i < hdr.fb_count; i++) {
+                struct font_cache_fb cf;
+                memcpy(&cf, fb_raw + (size_t)i * sizeof cf, sizeof cf);
+                if (cf.path_off >= hdr.str_bytes || cf.index < 0 || strtab[cf.path_off] != '/') {
+                    fbs_ok = false;
+                    break;
+                }
+                fb_str_bytes += strlen(strtab + cf.path_off) + 1;
+            }
+            if (fbs_ok && fb_str_bytes > 0) {
+                struct fb_font *fbs = calloc(hdr.fb_count, sizeof *fbs);
+                char *strs = malloc(fb_str_bytes);
+                if (fbs && strs) {
+                    size_t off = 0;
+                    for (uint32_t i = 0; i < hdr.fb_count; i++) {
+                        struct font_cache_fb cf;
+                        memcpy(&cf, fb_raw + (size_t)i * sizeof cf, sizeof cf);
+                        const char *fp = strtab + cf.path_off;
+                        size_t flen = strlen(fp) + 1;
+                        memcpy(strs + off, fp, flen);
+                        fbs[i].path_off = (uint32_t)off;
+                        fbs[i].index = cf.index;
+                        fbs[i].face_id = -1;
+                        fbs[i].has_astral = cf.has_astral ? 1 : 0;
+                        memcpy(fbs[i].bmp_pages, cf.bmp_pages, sizeof fbs[i].bmp_pages);
+                        off += flen;
+                    }
+                    f->fallbacks = fbs;
+                    f->fb_strings = strs;
+                    f->fb_count = (int)hdr.fb_count;
+                } else {
+                    free(fbs);
+                    free(strs);
+                    f->fb_loaded = false;
+                }
+            } else if (!fbs_ok) {
+                f->fb_loaded = false;
+            }
+        }
+    }
+    free(buf);
+    return true;
+}
+
+static void font_cache_save(const struct mc_font *f)
+{
+    if (!font_cache_enabled() || !f->family[0] || !f->styles[0].path)
+        return;
+    char root[PATH_MAX], dir[PATH_MAX], final_path[PATH_MAX];
+    if (!font_cache_paths(root, dir, final_path))
+        return;
+    (void)mkdir(root, 0700);
+    (void)mkdir(dir, 0700);
+    struct stat dst;
+    if (lstat(dir, &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != getuid())
+        return;
+
+    struct font_cache_hdr hdr = {.magic = FONT_CACHE_MAGIC, .fb_cached = f->fb_loaded ? 1 : 0};
+    memcpy(hdr.family, f->family, sizeof hdr.family);
+    hdr.family[sizeof hdr.family - 1] = '\0';
+    collect_fc_stamps(hdr.stamps);
+
+    size_t str_bytes = 0;
+    for (int s = 0; s < 4; s++) {
+        if (f->styles[s].path && f->styles[s].path[0] == '/') {
+            hdr.styles[s].path_off = (uint32_t)str_bytes;
+            hdr.styles[s].index = f->styles[s].index;
+            hdr.styles[s].synth = f->styles[s].synth;
+            str_bytes += strlen(f->styles[s].path) + 1;
+        } else {
+            hdr.styles[s].path_off = UINT32_MAX;
+            hdr.styles[s].index = 0;
+            hdr.styles[s].synth = (uint8_t)s;
+        }
+    }
+
+    uint32_t fb_n = 0;
+    size_t fb_str_bytes = 0;
+    if (f->fb_loaded && f->fallbacks && f->fb_strings && f->fb_count > 0) {
+        for (int i = 0; i < f->fb_count && fb_n < FONT_CACHE_MAX_FBS; i++) {
+            const char *fp = f->fb_strings + f->fallbacks[i].path_off;
+            size_t flen = strlen(fp) + 1;
+            size_t next_total = sizeof hdr + (size_t)(fb_n + 1) * sizeof(struct font_cache_fb) +
+                                str_bytes + fb_str_bytes + flen;
+            if (next_total > FONT_CACHE_MAX_BYTES)
+                break;
+            fb_str_bytes += flen;
+            fb_n++;
+        }
+        if ((int)fb_n < f->fb_count) {
+            hdr.fb_cached = 0;
+            fb_n = 0;
+            fb_str_bytes = 0;
+        }
+    }
+    hdr.fb_count = fb_n;
+    hdr.str_bytes = (uint32_t)(str_bytes + fb_str_bytes);
+    size_t total = sizeof hdr + (size_t)fb_n * sizeof(struct font_cache_fb) + hdr.str_bytes;
+    if (total > FONT_CACHE_MAX_BYTES)
+        return;
+
+    uint8_t *buf = malloc(total);
+    if (!buf)
+        return;
+    memcpy(buf, &hdr, sizeof hdr);
+    size_t pos = sizeof hdr;
+    size_t soff = str_bytes;
+    for (uint32_t i = 0; i < fb_n; i++) {
+        const struct fb_font *fb = &f->fallbacks[i];
+        struct font_cache_fb cf = {
+            .path_off = (uint32_t)soff,
+            .index = fb->index,
+            .has_astral = fb->has_astral,
+        };
+        memcpy(cf.bmp_pages, fb->bmp_pages, sizeof cf.bmp_pages);
+        memcpy(buf + pos, &cf, sizeof cf);
+        pos += sizeof cf;
+        soff += strlen(f->fb_strings + fb->path_off) + 1;
+    }
+    for (int s = 0; s < 4; s++) {
+        if (f->styles[s].path && f->styles[s].path[0] == '/') {
+            size_t len = strlen(f->styles[s].path) + 1;
+            memcpy(buf + pos, f->styles[s].path, len);
+            pos += len;
+        }
+    }
+    for (uint32_t i = 0; i < fb_n; i++) {
+        const char *fp = f->fb_strings + f->fallbacks[i].path_off;
+        size_t len = strlen(fp) + 1;
+        memcpy(buf + pos, fp, len);
+        pos += len;
+    }
+
+    static unsigned seq = 0;
+    char tmp_path[PATH_MAX];
+    int tn = snprintf(tmp_path, sizeof tmp_path, "%s/font-v1.%ld.%u", dir, (long)getpid(), ++seq);
+    if (tn > 0 && (size_t)tn < sizeof tmp_path) {
+        int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            size_t done = 0;
+            while (done < total) {
+                ssize_t w = write(fd, buf + done, total - done);
+                if (w < 0 && errno == EINTR)
+                    continue;
+                if (w <= 0)
+                    break;
+                done += (size_t)w;
+            }
+            bool ok = close(fd) == 0 && done == total;
+            if (!ok || rename(tmp_path, final_path) != 0)
+                unlink(tmp_path);
+        }
+    }
+    free(buf);
+}
+
 static bool init_freetype(struct mc_font *f, const char *family, int ft_pixels, bool want_styles)
 {
     f->ft_tried = true;
     f->ft_pixels = ft_pixels < 8 ? 8 : ft_pixels > 48 ? 48 : ft_pixels;
+    if (!f->family[0])
+        snprintf(f->family, sizeof f->family, "%s", family);
     if (!f->lib && FT_Init_FreeType(&f->lib))
         return false;
+    if (font_cache_load(f, family, want_styles))
+        return true;
+
     FcConfig *cfg = FcInitLoadConfigAndFonts();
     if (!cfg)
         return false;
-    FcPattern *pat = fc_make_pat(cfg, (const FcChar8 *)family, -1);
+    FcPattern *pat = fc_make_pat(cfg, (const FcChar8 *)family, -1, true);
     if (!pat) {
         FcConfigDestroy(cfg);
         FcFini();
         return false;
     }
     FcResult result;
-    FcFontSet *set = FcFontSort(cfg, pat, FcTrue, NULL, &result);
-    FcPatternDestroy(pat);
+    FcPattern *match = FcFontMatch(cfg, pat, &result);
 
     bool ok = false;
-    if (set) {
-        int primary_i = -1;
-        for (int i = 0; i < set->nfont; i++) {
-            const char *file = fc_str(set->fonts[i], FC_FILE);
-            if (!file)
-                continue;
-            FT_Face face = open_ft_file(f, file, fc_int(set->fonts[i], FC_INDEX, 0));
-            if (!face)
-                continue;
-            if (register_face(f, face) == 0) {
-                primary_i = i;
-                f->styles[0] = (struct style_spec){.face_id = 0, .synth = 0};
+    if (match) {
+        const char *file = fc_str(match, FC_FILE);
+        int idx = fc_int(match, FC_INDEX, 0);
+        if (file) {
+            FT_Face face = open_ft_file(f, file, idx);
+            if (face && register_face(f, face) == 0) {
+                f->styles[0] = (struct style_spec){
+                    .path = strdup(file), .index = idx, .face_id = 0, .synth = 0};
                 if (want_styles)
-                    record_style_specs(f, cfg, set->fonts[i]);
-                record_fallbacks(f, set, primary_i);
+                    record_style_specs(f, cfg, match);
                 ok = true;
             }
-            break;
         }
-        FcFontSetDestroy(set);
+        FcPatternDestroy(match);
+    }
+    if (!ok) {
+        FcFontSet *set = FcFontSort(cfg, pat, FcTrue, NULL, &result);
+        if (set) {
+            for (int i = 0; i < set->nfont; i++) {
+                const char *file = fc_str(set->fonts[i], FC_FILE);
+                if (!file)
+                    continue;
+                int idx = fc_int(set->fonts[i], FC_INDEX, 0);
+                FT_Face face = open_ft_file(f, file, idx);
+                if (!face)
+                    continue;
+                if (register_face(f, face) == 0) {
+                    f->styles[0] = (struct style_spec){
+                        .path = strdup(file), .index = idx, .face_id = 0, .synth = 0};
+                    if (want_styles)
+                        record_style_specs(f, cfg, set->fonts[i]);
+                    record_fallbacks(f, set, file, idx);
+                    f->fb_loaded = true;
+                    ok = true;
+                }
+                break;
+            }
+            FcFontSetDestroy(set);
+        }
+    }
+    FcPatternDestroy(pat);
+    FcConfigDestroy(cfg);
+    FcFini();
+    malloc_trim(0);
+    if (ok && want_styles)
+        font_cache_save(f);
+    return ok;
+}
+
+static void init_fallbacks(struct mc_font *f)
+{
+    f->fb_loaded = true;
+    FcConfig *cfg = FcInitLoadConfigAndFonts();
+    if (!cfg)
+        return;
+    const char *fam = f->family[0] ? f->family : "monospace";
+    FcPattern *pat = fc_make_pat(cfg, (const FcChar8 *)fam, -1, false);
+    if (pat) {
+        FcResult result;
+        FcFontSet *set = FcFontSort(cfg, pat, FcTrue, NULL, &result);
+        if (set) {
+            record_fallbacks(f, set, f->styles[0].path, f->styles[0].index);
+            FcFontSetDestroy(set);
+        }
+        FcPatternDestroy(pat);
     }
     FcConfigDestroy(cfg);
     FcFini();
     malloc_trim(0);
-    return ok;
+    if (!f->has_psf && f->styles[0].path)
+        font_cache_save(f);
 }
 
 static int ensure_style_face(struct mc_font *f, unsigned s)
@@ -756,6 +1241,8 @@ __attribute__((noinline))
 #endif
 static int load_fallback(struct mc_font *f, uint32_t ch, FT_UInt *out_gid)
 {
+    if (!f->fb_loaded)
+        init_fallbacks(f);
     if (!f->fallbacks || f->loaded >= FACES)
         return -1;
     bool astral = ch >= 0x10000u;

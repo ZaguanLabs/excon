@@ -66,6 +66,10 @@ bool mc_panel_open(struct mc_panel_keys *keys, struct libseat *seat, struct udev
         return false;
     bool ok = udev_enumerate_add_match_subsystem(list, "input") >= 0 &&
               udev_enumerate_add_match_sysname(list, "event*") >= 0 &&
+              udev_enumerate_add_match_property(list, "ID_INPUT_KEYBOARD", "1") >= 0 &&
+              (!pointer ||
+               (udev_enumerate_add_match_property(list, "ID_INPUT_MOUSE", "1") >= 0 &&
+                udev_enumerate_add_match_property(list, "ID_INPUT_TOUCHPAD", "1") >= 0)) &&
               udev_enumerate_scan_devices(list) >= 0;
     struct udev_list_entry *entry;
     bool usable = false;

@@ -87,8 +87,8 @@ repeat_delay_ms=400
 repeat_hz=28
 copy_key=c
 paste_key=v
-screensaver=ssvr --palette prism   # optional idle screensaver overlay command
-screensaver_timeout=5m             # off/0, or 5s..24h (e.g. 45s, 5m, 1m30s)
+screensaver=exconsaver --palette prism   # optional idle screensaver overlay command
+screensaver_timeout=5m                   # off/0, or 5s..24h (e.g. 45s, 5m, 1m30s)
 ```
 
 Use `excon --defaults` to bypass user configuration, or `excon --profile` to print launch-stage and average/max frame and page-flip timings to `stderr` on exit.
@@ -117,6 +117,13 @@ infocmp excon
 | Mouse drag / wheel | Select text (hold `Shift` to bypass app mouse mode) / scroll history |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy to session-local clipboard / paste (multiline pastes ask confirmation) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom DRM font size up / down / reset |
+
+## Companion extensions
+
+`excon` stays intentionally focused on being a minimal, hardened terminal emulator. Two companion ZaguanLabs projects extend the console experience naturally:
+
+- **[Moon](https://github.com/ZaguanLabs/moon-ttf)** — a monospace TrueType font family (Regular, Bold, Italic, and Bold Italic) well suited to `excon`'s DRM/FreeType/HarfBuzz renderer. Set `font=Moon` in `~/.config/excon/config`.
+- **[exconsaver](https://github.com/ZaguanLabs/exconsaver)** — a companion terminal screensaver that runs inside `excon`'s isolated idle overlay without disturbing your underlying session or leaking waking keypresses. Set `screensaver=exconsaver --palette prism` and `screensaver_timeout=5m` in `~/.config/excon/config`.
 
 ## Building from source
 

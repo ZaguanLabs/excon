@@ -13,7 +13,7 @@ int main(void)
     CHECK(fd >= 0);
     const char *tests[] = {
         ("# user\nbackend=text\nlayout=no\nvariant=nodeadkeys\nfont_size=14\nhistory_mib=2\n"
-         "screensaver=ssvr --palette glacier --gap\nscreensaver_timeout=1m30s\n"),
+         "screensaver=exconsaver --palette glacier --gap\nscreensaver_timeout=1m30s\n"),
         "backend=fbdev",
         "layout=../../data",
         "variant=../bad",
@@ -25,10 +25,10 @@ int main(void)
         "bogus=1",
         "paste_key=foo",
         "screensaver_timeout=5m\n",
-        "screensaver=ssvr\nscreensaver_timeout=4s\n",
-        "screensaver=ssvr\nscreensaver_timeout=86401s\n",
-        "screensaver=ssvr\nscreensaver_timeout=5m5m\n",
-        "screensaver=ssvr\nscreensaver_timeout=1m30\n",
+        "screensaver=exconsaver\nscreensaver_timeout=4s\n",
+        "screensaver=exconsaver\nscreensaver_timeout=86401s\n",
+        "screensaver=exconsaver\nscreensaver_timeout=5m5m\n",
+        "screensaver=exconsaver\nscreensaver_timeout=1m30\n",
         "screensaver=   \nscreensaver_timeout=30s\n"};
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         CHECK(mc_config_read(&config, true));
@@ -40,7 +40,7 @@ int main(void)
         if (!i)
             CHECK(config.from_file && config.backend == MC_TEXT && config.pixels == 14 &&
                   !strcmp(config.layout, "no") && !strcmp(config.variant, "nodeadkeys") &&
-                  !strcmp(config.screensaver, "ssvr --palette glacier --gap") &&
+                  !strcmp(config.screensaver, "exconsaver --palette glacier --gap") &&
                   config.screensaver_timeout == 90);
     }
     /* Verify additional timeout formats: off, 0, plain seconds, minutes, hours. */
@@ -48,13 +48,13 @@ int main(void)
         const char *line;
         int expected;
     } durations[] = {
-        {"screensaver=ssvr\nscreensaver_timeout=off\n", 0},
-        {"screensaver=ssvr\nscreensaver_timeout=0\n", 0},
-        {"screensaver=ssvr\nscreensaver_timeout=300\n", 300},
-        {"screensaver=ssvr\nscreensaver_timeout=45s\n", 45},
-        {"screensaver=ssvr\nscreensaver_timeout=5m\n", 300},
-        {"screensaver=ssvr\nscreensaver_timeout=1h\n", 3600},
-        {"screensaver=ssvr\nscreensaver_timeout=2h15m5s\n", 8105},
+        {"screensaver=exconsaver\nscreensaver_timeout=off\n", 0},
+        {"screensaver=exconsaver\nscreensaver_timeout=0\n", 0},
+        {"screensaver=exconsaver\nscreensaver_timeout=300\n", 300},
+        {"screensaver=exconsaver\nscreensaver_timeout=45s\n", 45},
+        {"screensaver=exconsaver\nscreensaver_timeout=5m\n", 300},
+        {"screensaver=exconsaver\nscreensaver_timeout=1h\n", 3600},
+        {"screensaver=exconsaver\nscreensaver_timeout=2h15m5s\n", 8105},
     };
     for (size_t i = 0; i < sizeof durations / sizeof *durations; i++) {
         CHECK(mc_config_read(&config, true));

@@ -18,7 +18,7 @@
 # Optional XKB layout variant (e.g., nodeadkeys)
 #variant=
 
-# DRM font: Fontconfig family name (e.g., monospace, DejaVu Sans Mono),
+# DRM font: Fontconfig family name (e.g., monospace, Moon, DejaVu Sans Mono),
 # Linux console font name (e.g., sun12x22, LatGrkCyr-12x22), or full path
 # to a .psf/.psfu/.psf.gz/.psfu.gz file. Missing Unicode glyphs fall back
 # automatically to Fontconfig/FreeType.
@@ -44,5 +44,5 @@
 # keyboard or mouse input; any key or mouse movement restores your session.
 # Timeout accepts off/0, seconds (e.g. 90 or 90s), minutes (5m), hours (1h),
 # or compound durations (1m30s), bounded to 5s..24h.
-#screensaver=ssvr --palette prism
+#screensaver=exconsaver --palette prism
 #screensaver_timeout=5m

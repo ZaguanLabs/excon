@@ -190,6 +190,96 @@ static void c1_utf8_and_resize_regression(void)
     mc_term_free(t);
 }
 
+static void split_utf8_regression(void)
+{
+    /* Regression for btop corruption: libvterm kept separate UTF8DecoderData
+     * states in state->encoding[0] (used when a chunk started with ASCII) and
+     * state->encoding_utf8 (used when the next chunk started with >=0x80), so
+     * splitting a multi-byte UTF-8 glyph that followed ASCII emitted spurious
+     * U+FFFD cells, shifted relative cursor moves, and left stale decoder state
+     * that fired another U+FFFD on the next ASCII run. */
+    const char stream[] =
+        "   \xe2\xa3\xbf" CSI "4D" CSI "1mTotal:" CSI "0m\r\n"
+        "a\xc3\xb8" "b\xe2\x96\x88" "c\xe2\x94\x82" "d\xf0\x9f\x9a\x80" "e\r\n"
+        "\033(B  \xe2\xa3\xbfX\r\n"
+        "\033(0qq\xe2\x94\x82\033(B  \xe2\x96\x88Y";
+    size_t slen = sizeof stream - 1;
+    struct capture out = {0};
+    struct mc_term *ref = mc_term_new(6, 32, collect, &out);
+    struct mc_frame fref = {0};
+    CHECK(ref && mc_term_feed(ref, stream, slen) && mc_term_frame(ref, &fref));
+    for (int i = 0; i < fref.rows * fref.cols; i++)
+        CHECK(fref.cells[i].chars[0] != 0xfffd);
+
+    /* Every single 2-way split offset must match unsplit decoding identically. */
+    for (size_t split = 0; split <= slen; split++) {
+        struct mc_term *t = mc_term_new(6, 32, collect, &out);
+        struct mc_frame f = {0};
+        CHECK(t && mc_term_feed(t, stream, split) &&
+              mc_term_feed(t, stream + split, slen - split) && mc_term_frame(t, &f));
+        CHECK(f.cursor_row == fref.cursor_row && f.cursor_col == fref.cursor_col);
+        CHECK(!memcmp(f.cells, fref.cells, (size_t)f.rows * f.cols * sizeof *f.cells));
+        mc_frame_free(&f);
+        mc_term_free(t);
+    }
+
+    /* Repeated fixed small chunk sizes (2, 3, 5, 7 bytes) must also match. */
+    static const size_t chunks[] = {1, 2, 3, 5, 7};
+    for (size_t ci = 0; ci < sizeof chunks / sizeof *chunks; ci++) {
+        struct mc_term *t = mc_term_new(6, 32, collect, &out);
+        struct mc_frame f = {0};
+        CHECK(t);
+        for (size_t off = 0; off < slen; off += chunks[ci]) {
+            size_t n = slen - off > chunks[ci] ? chunks[ci] : slen - off;
+            CHECK(mc_term_feed(t, stream + off, n));
+        }
+        CHECK(mc_term_frame(t, &f));
+        CHECK(f.cursor_row == fref.cursor_row && f.cursor_col == fref.cursor_col);
+        CHECK(!memcmp(f.cells, fref.cells, (size_t)f.rows * f.cols * sizeof *f.cells));
+        mc_frame_free(&f);
+        mc_term_free(t);
+    }
+    mc_frame_free(&fref);
+    mc_term_free(ref);
+
+    /* Truncated UTF-8 followed by ASCII across chunk boundaries (default UTF-8,
+     * ESC ( B, ESC ( 0, and SS2) must emit one U+FFFD and decode subsequent text cleanly. */
+    struct mc_term *t = mc_term_new(4, 16, collect, &out);
+    struct mc_cell c = {0};
+    CHECK(t);
+    FEED(t, "a\xe2");
+    FEED(t, "b\xe2\x94\x82");
+    CHECK(mc_term_cell(t, 0, 0, &c) && c.chars[0] == 'a');
+    CHECK(mc_term_cell(t, 0, 1, &c) && c.chars[0] == 0xfffd);
+    CHECK(mc_term_cell(t, 0, 2, &c) && c.chars[0] == 'b');
+    CHECK(mc_term_cell(t, 0, 3, &c) && c.chars[0] == 0x2502);
+
+    FEED(t, "\r\n\033(B\xe2");
+    FEED(t, "Z\xe2\x96\x88");
+    CHECK(mc_term_cell(t, 1, 0, &c) && c.chars[0] == 0xfffd);
+    CHECK(mc_term_cell(t, 1, 1, &c) && c.chars[0] == 'Z');
+    CHECK(mc_term_cell(t, 1, 2, &c) && c.chars[0] == 0x2588);
+
+    FEED(t, "\r\n\033(0\xe2");
+    FEED(t, "q\xe2\x94\x82");
+    CHECK(mc_term_cell(t, 2, 0, &c) && c.chars[0] == 0xfffd);
+    CHECK(mc_term_cell(t, 2, 1, &c) && c.chars[0] == 0x2500);
+    CHECK(mc_term_cell(t, 2, 2, &c) && c.chars[0] == 0x2502);
+
+    FEED(t, "\r\n\033(B\033*0\xe2");
+    FEED(t, "\033Nqq");
+    CHECK(mc_term_cell(t, 3, 0, &c) && c.chars[0] == 0xfffd);
+    CHECK(mc_term_cell(t, 3, 1, &c) && c.chars[0] == 0x2500);
+    CHECK(mc_term_cell(t, 3, 2, &c) && c.chars[0] == 'q');
+
+    /* Hard reset (RIS) must clear any pending partial UTF-8 bytes. */
+    FEED(t, "\xe2");
+    FEED(t, "\033c\xe2\x94\x82");
+    CHECK(mc_term_cell(t, 0, 0, &c) && c.chars[0] == 0x2502);
+    CHECK(mc_term_cell(t, 0, 1, &c) && c.chars[0] == 0);
+    mc_term_free(t);
+}
+
 int main(void)
 {
     modes();
@@ -197,4 +287,5 @@ int main(void)
     keys();
     extended_keys_and_locks();
     c1_utf8_and_resize_regression();
+    split_utf8_regression();
 }

@@ -1,6 +1,6 @@
 diff -ruN a/include/vterm.h b/include/vterm.h
---- a/include/vterm.h	2026-12-26 23:18:29.742347264 +0100
-+++ b/include/vterm.h	2026-12-26 22:56:10.923450450 +0100
+--- a/include/vterm.h	2026-12-30 12:18:34.022377773 +0100
++++ b/include/vterm.h	2026-12-30 12:19:23.185449480 +0100
 @@ -437,6 +437,7 @@
    int (*resize)(int rows, int cols, VTermStateFields *fields, void *user);
    int (*setlineinfo)(int row, const VTermLineInfo *newinfo, const VTermLineInfo *oldinfo, void *user);
@@ -30,9 +30,9 @@ diff -ruN a/include/vterm.h b/include/vterm.h
  
  /**
 diff -ruN a/src/encoding.c b/src/encoding.c
---- a/src/encoding.c	2026-12-26 23:18:29.743011388 +0100
-+++ b/src/encoding.c	2026-12-26 23:00:26.685313201 +0100
-@@ -185,16 +185,39 @@
+--- a/src/encoding.c	2026-12-30 12:19:10.816454952 +0100
++++ b/src/encoding.c	2026-12-30 12:19:23.185564781 +0100
+@@ -198,16 +198,39 @@
    .decode = &decode_usascii,
  };
  
@@ -79,7 +79,7 @@ diff -ruN a/src/encoding.c b/src/encoding.c
    int is_gr = bytes[*pos] & 0x80;
  
    for(; *pos < bytelen && *cpi < cplen; (*pos)++) {
-@@ -203,15 +226,13 @@
+@@ -216,15 +239,13 @@
      if(c < 0x20 || c == 0x7f || c >= 0x80)
        return;
  
@@ -100,8 +100,8 @@ diff -ruN a/src/encoding.c b/src/encoding.c
  static struct {
    VTermEncodingType type;
 diff -ruN a/src/screen.c b/src/screen.c
---- a/src/screen.c	2026-12-26 23:18:29.743259810 +0100
-+++ b/src/screen.c	2026-12-26 23:16:49.132470225 +0100
+--- a/src/screen.c	2026-12-30 12:18:34.026182007 +0100
++++ b/src/screen.c	2026-12-30 12:19:23.185676501 +0100
 @@ -60,6 +60,7 @@
  
    unsigned int global_reverse : 1;
@@ -825,8 +825,8 @@ diff -ruN a/src/screen.c b/src/screen.c
  
  void vterm_screen_set_default_colors(VTermScreen *screen, const VTermColor *default_fg, const VTermColor *default_bg)
 diff -ruN a/src/state.c b/src/state.c
---- a/src/state.c	2026-12-26 23:18:29.743380741 +0100
-+++ b/src/state.c	2026-12-26 23:17:30.562772064 +0100
+--- a/src/state.c	2026-12-30 12:19:10.826455026 +0100
++++ b/src/state.c	2026-12-30 12:19:30.277555991 +0100
 @@ -95,6 +95,7 @@
    state->encoding_utf8.enc = vterm_lookup_encoding(ENC_UTF8, 'u');
    if(*state->encoding_utf8.enc->init)
@@ -835,7 +835,7 @@ diff -ruN a/src/state.c b/src/state.c
  
    return state;
  }
-@@ -280,8 +281,61 @@
+@@ -280,8 +281,62 @@
  {
    VTermState *state = user;
  
@@ -847,6 +847,7 @@ diff -ruN a/src/state.c b/src/state.c
 +  /* Fast batch path for printable US-ASCII runs (the common terminal case). */
 +  if(!state->gsingle_set && !state->mode.insert &&
 +     state->encoding[state->gl_set].enc == state->encoding_ascii &&
++     !(state->vt->mode.utf8 && vterm_utf8_pending(state->encoding_utf8.data)) &&
 +     state->callbacks && state->callbacks->putascii &&
 +     !(state->lineinfo[state->pos.row].doublewidth | state->lineinfo[state->pos.row].doubleheight) &&
 +     (unsigned char)bytes[0] >= 0x20 && (unsigned char)bytes[0] < 0x7f) {
@@ -897,7 +898,7 @@ diff -ruN a/src/state.c b/src/state.c
    uint32_t *codepoints = (uint32_t *)(state->vt->tmpbuffer);
    size_t maxpoints = (state->vt->tmpbuffer_len) / sizeof(uint32_t);
  
-@@ -1631,6 +1685,7 @@
+@@ -1646,6 +1701,7 @@
    return 0;
  }
  
@@ -905,7 +906,7 @@ diff -ruN a/src/state.c b/src/state.c
  static uint8_t unbase64one(char c)
  {
    if(c >= 'A' && c <= 'Z')
-@@ -1806,6 +1861,7 @@
+@@ -1821,6 +1877,7 @@
        state->tmp.selection.recvpartial = (n << 24) | x;
    }
  }
@@ -913,7 +914,7 @@ diff -ruN a/src/state.c b/src/state.c
  
  static int on_osc(int command, VTermStringFragment frag, void *user)
  {
-@@ -1826,9 +1882,10 @@
+@@ -1841,9 +1898,10 @@
        return 1;
  
      case 52:
@@ -925,7 +926,7 @@ diff -ruN a/src/state.c b/src/state.c
        return 1;
  
      default:
-@@ -1866,26 +1923,37 @@
+@@ -1881,26 +1939,37 @@
        int argc = vterm_state_getpen(state, args, sizeof(args)/sizeof(args[0]));
        size_t cur = 0;
  
@@ -972,7 +973,7 @@ diff -ruN a/src/state.c b/src/state.c
        vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
        return;
      }
-@@ -1985,24 +2053,17 @@
+@@ -2000,24 +2069,17 @@
    VTermPos oldpos = state->pos;
  
    if(cols != state->cols) {
@@ -1010,7 +1011,7 @@ diff -ruN a/src/state.c b/src/state.c
      vterm_allocator_free(state->vt, state->tabstops);
 diff -ruN a/src/unicode.c b/src/unicode.c
 --- a/src/unicode.c	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/unicode.c	2026-12-26 23:03:32.262664789 +0100
++++ b/src/unicode.c	2026-12-30 12:19:23.186074414 +0100
 @@ -68,13 +68,18 @@
   */
  
@@ -1148,8 +1149,8 @@ diff -ruN a/src/unicode.c b/src/unicode.c
 +  return is_combining_ucs(codepoint);
  }
 diff -ruN a/src/vterm.c b/src/vterm.c
---- a/src/vterm.c	2026-12-26 23:18:29.743494082 +0100
-+++ b/src/vterm.c	2026-12-26 23:11:37.882202616 +0100
+--- a/src/vterm.c	2026-12-30 12:18:34.026473854 +0100
++++ b/src/vterm.c	2026-12-30 12:19:23.186180605 +0100
 @@ -172,71 +172,60 @@
    va_end(args);
  }
@@ -1262,8 +1263,8 @@ diff -ruN a/src/vterm.c b/src/vterm.c
  
  size_t vterm_output_get_buffer_size(const VTerm *vt)
 diff -ruN a/src/vterm_internal.h b/src/vterm_internal.h
---- a/src/vterm_internal.h	2026-12-26 23:18:29.743537802 +0100
-+++ b/src/vterm_internal.h	2026-12-26 22:45:37.664836660 +0100
+--- a/src/vterm_internal.h	2026-12-30 12:19:10.822454996 +0100
++++ b/src/vterm_internal.h	2026-12-30 12:19:23.186261956 +0100
 @@ -123,6 +123,7 @@
    } mode;
  

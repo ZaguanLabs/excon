@@ -1,7 +1,7 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.0.2
+Version:        1.0.3
 Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
@@ -86,6 +86,10 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Wed Dec 30 2026 Excon Builders <builder@localhost> 1.0.3-1
+- Fix libvterm split-chunk UTF-8 corruption after ASCII runs (spurious U+FFFD and relative cursor drift in TUI apps like btop), flush truncated UTF-8 across G0/G2 charset switches, and clear UTF-8 decoder state on hard reset (RIS)
+- Rename ssvr references to exconsaver and document Moon and exconsaver companion extensions
+
 * Sun Dec 27 2026 Excon Builders <builder@localhost> 1.0.2-1
 - Pipeline startup: probe DRM mode and exact geometry first, spawn child PTY early in parallel with buffer and input setup, and coalesce initial output into Frame #1 with zero blank-screen flash
 - Allocate DRM backbuffer after Frame #1 and paint existing terminal content first on VT-switch resume

@@ -1,6 +1,6 @@
-diff -ruN a/libvterm-0.3.3/src/encoding.c b/libvterm-0.3.3/src/encoding.c
+diff -ruN a/src/encoding.c b/src/encoding.c
 --- a/src/encoding.c	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/encoding.c	2026-12-26 15:15:34.241318564 +0100
++++ b/src/encoding.c	2026-12-30 12:19:10.816454952 +0100
 @@ -46,8 +46,12 @@
        return;
  
@@ -33,9 +33,29 @@ diff -ruN a/libvterm-0.3.3/src/encoding.c b/libvterm-0.3.3/src/encoding.c
        cp[(*cpi)++] = UNICODE_INVALID;
      }
    }
-diff -ruN a/libvterm-0.3.3/src/parser.c b/libvterm-0.3.3/src/parser.c
+@@ -159,6 +165,19 @@
+   .decode = &decode_utf8,
+ };
+ 
++INTERNAL int vterm_utf8_pending(const void *data_)
++{
++  const struct UTF8DecoderData *data = data_;
++  return data->bytes_remaining != 0;
++}
++
++INTERNAL void vterm_utf8_clear(void *data_)
++{
++  struct UTF8DecoderData *data = data_;
++  data->bytes_remaining = 0;
++  data->bytes_total     = 0;
++}
++
+ static void decode_usascii(VTermEncoding *enc, void *data,
+                            uint32_t cp[], int *cpi, int cplen,
+                            const char bytes[], size_t *pos, size_t bytelen)
+diff -ruN a/src/parser.c b/src/parser.c
 --- a/src/parser.c	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/parser.c	2026-12-26 15:15:34.241369084 +0100
++++ b/src/parser.c	2026-12-30 12:18:34.025934980 +0100
 @@ -142,7 +142,7 @@
  
      if(c == 0x00 || c == 0x7f) { // NUL, DEL
@@ -125,9 +145,9 @@ diff -ruN a/libvterm-0.3.3/src/parser.c b/libvterm-0.3.3/src/parser.c
        string_len -= 1;
      string_fragment(vt, string_start, string_len, false);
    }
-diff -ruN a/libvterm-0.3.3/src/pen.c b/libvterm-0.3.3/src/pen.c
+diff -ruN a/src/pen.c b/src/pen.c
 --- a/src/pen.c	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/pen.c	2026-12-26 15:15:34.257819788 +0100
++++ b/src/pen.c	2026-12-30 12:18:34.026037580 +0100
 @@ -93,20 +93,32 @@
    switch(palette) {
    case 2: // RGB mode - 3 args contain colour values directly
@@ -287,9 +307,9 @@ diff -ruN a/libvterm-0.3.3/src/pen.c b/libvterm-0.3.3/src/pen.c
      if(state->pen.baseline == VTERM_BASELINE_RAISE)
        args[argi++] = 73;
      else if(state->pen.baseline == VTERM_BASELINE_LOWER)
-diff -ruN a/libvterm-0.3.3/src/screen.c b/libvterm-0.3.3/src/screen.c
+diff -ruN a/src/screen.c b/src/screen.c
 --- a/src/screen.c	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/screen.c	2026-12-26 15:15:34.258107440 +0100
++++ b/src/screen.c	2026-12-30 12:18:34.026182007 +0100
 @@ -186,8 +186,11 @@
    if(i < VTERM_MAX_CHARS_PER_CELL)
      cell->chars[i] = 0;
@@ -356,9 +376,9 @@ diff -ruN a/libvterm-0.3.3/src/screen.c b/libvterm-0.3.3/src/screen.c
        if(old_cursor.row == old_row && old_cursor.col >= old_col) {
          new_cursor.row = new_row, new_cursor.col = (old_cursor.col - old_col + new_col);
          if(new_cursor.col >= new_cols)
-diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
---- a/src/state.c	2026-12-26 15:15:34.239563101 +0100
-+++ b/src/state.c	2026-12-26 15:15:34.258034759 +0100
+diff -ruN a/src/state.c b/src/state.c
+--- a/src/state.c	2026-12-30 12:18:34.022580764 +0100
++++ b/src/state.c	2026-12-30 12:19:10.826455026 +0100
 @@ -113,6 +113,10 @@
  {
    if(!downward && !rightward)
@@ -370,7 +390,32 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
  
    int rows = rect.end_row - rect.start_row;
    if(downward > rows)
-@@ -309,7 +313,8 @@
+@@ -290,8 +294,23 @@
+     state->vt->mode.utf8   ? &state->encoding_utf8 :
+                              &state->encoding[state->gr_set];
+ 
++  size_t cplen = state->gsingle_set ? 1 : maxpoints;
++  if(encoding->enc == state->encoding_utf8.enc) {
++    encoding = &state->encoding_utf8;
++    if(state->gsingle_set && !(bytes[eaten] & 0x80) &&
++       vterm_utf8_pending(encoding->data) && cplen < maxpoints)
++      cplen++;
++  }
++  else if(state->vt->mode.utf8 && vterm_utf8_pending(state->encoding_utf8.data)) {
++    if((size_t)npoints < maxpoints)
++      codepoints[npoints++] = 0xFFFD;
++    vterm_utf8_clear(state->encoding_utf8.data);
++    if(state->gsingle_set && cplen < maxpoints)
++      cplen++;
++  }
++
+   (*encoding->enc->decode)(encoding->enc, encoding->data,
+-      codepoints, &npoints, state->gsingle_set ? 1 : maxpoints,
++      codepoints, &npoints, cplen,
+       bytes, &eaten, len);
+ 
+   /* There's a chance an encoding (e.g. UTF-8) hasn't found enough bytes yet
+@@ -309,7 +328,8 @@
     * glyph output */
    if(vterm_unicode_is_combining(codepoints[i])) {
      /* See if the cursor has moved since */
@@ -380,7 +425,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
  #ifdef DEBUG_GLYPH_COMBINE
        int printpos;
        printf("DEBUG: COMBINING SPLIT GLYPH of chars {");
-@@ -325,9 +330,9 @@
+@@ -325,9 +345,9 @@
  
        /* Add extra ones */
        while(i < npoints && vterm_unicode_is_combining(codepoints[i])) {
@@ -393,7 +438,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
        }
        if(saved_i >= state->combine_chars_size)
          grow_combine_buffer(state);
-@@ -364,13 +369,10 @@
+@@ -364,13 +384,10 @@
      for( ; i < glyph_ends; i++) {
        chars[i - glyph_starts] = codepoints[i];
        int this_width = vterm_unicode_width(codepoints[i]);
@@ -411,7 +456,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
      }
  
      while(i < npoints && vterm_unicode_is_combining(codepoints[i]))
-@@ -379,6 +381,9 @@
+@@ -379,6 +396,9 @@
      chars[glyph_ends - glyph_starts] = 0;
      i--;
  
@@ -421,7 +466,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
  #ifdef DEBUG_GLYPH_COMBINE
      int printpos;
      printf("DEBUG: COMBINED GLYPH of %d chars {", glyph_ends - glyph_starts);
-@@ -580,6 +585,10 @@
+@@ -580,6 +600,10 @@
      VTermPos oldpos = state->pos;
  
      state->pos = state->saved.pos;
@@ -432,7 +477,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
  
      settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, state->saved.mode.cursor_visible);
      settermprop_bool(state, VTERM_PROP_CURSORBLINK,   state->saved.mode.cursor_blink);
-@@ -608,8 +617,9 @@
+@@ -608,8 +632,9 @@
          state->vt->mode.ctrl8bit = 0;
          break;
  
@@ -444,7 +489,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
          break;
  
        default:
-@@ -626,12 +636,20 @@
+@@ -626,12 +651,20 @@
          if(state->mode.leftrightmargin)
            break;
          set_lineinfo(state, state->pos.row, NO_FORCE, DWL_ON, DHL_TOP);
@@ -465,7 +510,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
          break;
  
        case '5': // DECSWL
-@@ -644,6 +662,10 @@
+@@ -644,6 +677,10 @@
          if(state->mode.leftrightmargin)
            break;
          set_lineinfo(state, state->pos.row, NO_FORCE, DWL_ON, DHL_OFF);
@@ -476,7 +521,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
          break;
  
        case '8': // DECALN
-@@ -1237,16 +1259,20 @@
+@@ -1237,16 +1274,20 @@
      break;
  
    case 0x62: { // REP - ECMA-48 8.3.103
@@ -501,7 +546,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
          state->at_phantom = 1;
          cancel_phantom = 0;
        }
-@@ -1833,7 +1859,7 @@
+@@ -1833,7 +1874,7 @@
    if(!frag.final)
      return;
  
@@ -510,7 +555,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
      case 'm': {
        // Query SGR
        long args[20];
-@@ -1878,7 +1904,7 @@
+@@ -1878,7 +1919,7 @@
  
      case ' '|('q'<<8): {
        // Query DECSCUSR
@@ -519,7 +564,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
        switch(state->mode.cursor_shape) {
          case VTERM_PROP_CURSORSHAPE_BLOCK:     reply = 2; break;
          case VTERM_PROP_CURSORSHAPE_UNDERLINE: reply = 4; break;
-@@ -1986,10 +2012,24 @@
+@@ -1986,10 +2027,24 @@
    state->rows = rows;
    state->cols = cols;
  
@@ -544,7 +589,7 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
  
    VTermStateFields fields = {
      .pos       = state->pos,
-@@ -2082,6 +2122,10 @@
+@@ -2082,6 +2137,10 @@
      state->fallbacks->reset(hard, state->fbdata);
    if(state->mode.alt_screen)
      settermprop_bool(state, VTERM_PROP_ALTSCREEN, 0);
@@ -555,9 +600,18 @@ diff -ruN a/libvterm-0.3.3/src/state.c b/libvterm-0.3.3/src/state.c
    state->scrollregion_top = 0;
    state->scrollregion_bottom = -1;
    state->scrollregion_left = 0;
-diff -ruN a/libvterm-0.3.3/src/vterm.c b/libvterm-0.3.3/src/vterm.c
+@@ -2125,6 +2184,8 @@
+     if(default_enc->init)
+       (*default_enc->init)(default_enc, state->encoding[i].data);
+   }
++  if(state->encoding_utf8.enc && state->encoding_utf8.enc->init)
++    (*state->encoding_utf8.enc->init)(state->encoding_utf8.enc, state->encoding_utf8.data);
+ 
+   state->gl_set = 0;
+   state->gr_set = 1;
+diff -ruN a/src/vterm.c b/src/vterm.c
 --- a/src/vterm.c	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/vterm.c	2026-12-26 15:15:34.258165610 +0100
++++ b/src/vterm.c	2026-12-30 12:18:34.026473854 +0100
 @@ -157,10 +157,11 @@
  
  INTERNAL void vterm_push_output_vsprintf(VTerm *vt, const char *format, va_list args)
@@ -653,9 +707,9 @@ diff -ruN a/libvterm-0.3.3/src/vterm.c b/libvterm-0.3.3/src/vterm.c
    }
  
    vterm_push_output_bytes(vt, vt->tmpbuffer, cur);
-diff -ruN a/libvterm-0.3.3/src/vterm_internal.h b/libvterm-0.3.3/src/vterm_internal.h
+diff -ruN a/src/vterm_internal.h b/src/vterm_internal.h
 --- a/src/vterm_internal.h	2023-08-03 20:43:52.000000000 +0200
-+++ b/src/vterm_internal.h	2026-12-26 15:15:34.241628286 +0100
++++ b/src/vterm_internal.h	2026-12-30 12:19:10.822454996 +0100
 @@ -212,6 +212,7 @@
          int leaderlen;
          char leader[CSI_LEADER_MAX];
@@ -664,3 +718,12 @@ diff -ruN a/libvterm-0.3.3/src/vterm_internal.h b/libvterm-0.3.3/src/vterm_inter
          int argi;
          long args[CSI_ARGS_MAX];
        } csi;
+@@ -290,6 +291,8 @@
+ void vterm_screen_free(VTermScreen *screen);
+ 
+ VTermEncoding *vterm_lookup_encoding(VTermEncodingType type, char designation);
++int vterm_utf8_pending(const void *data);
++void vterm_utf8_clear(void *data);
+ 
+ int vterm_unicode_width(uint32_t codepoint);
+ int vterm_unicode_is_combining(uint32_t codepoint);

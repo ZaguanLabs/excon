@@ -55,7 +55,7 @@ struct app {
     struct udev_monitor *monitor;
     int poll_fd, signals, rows, cols, pixels, exit_code;
     bool text, enabled, active, failed, done, dirty, writing, paused_read, profile, has_exit_code;
-    bool saver_ready, saver_active, saver_writing, saver_paused_read;
+    bool saver_ready, saver_active, saver_writing, saver_paused_read, bus_pending;
     int64_t next_frame, sync_end, flip_end, stall, switching, last_input, saver_stall;
     struct prof prof;
     char shell[PATH_MAX], saver_path[PATH_MAX], saver_buf[256];
@@ -444,6 +444,7 @@ static void switch_vt(void *ctx, unsigned vt)
     /* The kernel can hand off scanout before logind's pause signal reaches
      * our bus. Defer presentation without treating a request as a grant. */
     a->switching = clock_ms() + 500;
+    a->bus_pending = true;
     if (libseat_switch_session(a->seat, (int)vt) < 0) {
         a->stage = "VT switch";
         a->failed = true;
@@ -452,10 +453,10 @@ static void switch_vt(void *ctx, unsigned vt)
 
 static bool read_pty(struct app *a)
 {
-    /* Cap each read to 1 KiB so even worst-case query reply amplification
-     * (~15x from DECRQSS SGR) fits inside the remaining MC_QUEUE headroom
-     * before backpressure pauses EPOLLIN. */
-    char bytes[1024];
+    /* Cap each read to 4 KiB (N_TTY_BUF_SIZE) so even worst-case query reply
+     * amplification (~15x from DECRQSS SGR -> ~60 KiB) fits with >2x headroom
+     * inside MC_QUEUE/2 (128 KiB) before backpressure pauses EPOLLIN. */
+    char bytes[4096];
     int64_t limit = clock_ms() + 3;
     for (int i = 0; i <= 256; i++) {
         if (a->pty.length > MC_QUEUE / 2) {
@@ -466,7 +467,7 @@ static bool read_pty(struct app *a)
             }
             break;
         }
-        if (i == 256 || (i && clock_ms() >= limit))
+        if (i == 256 || (i && (i & 7) == 0 && clock_ms() >= limit))
             break;
         ssize_t n = read(a->pty.fd, bytes, sizeof bytes);
         if (n == 0 || (n < 0 && errno == EIO)) {
@@ -490,7 +491,9 @@ static void read_saver_pty(struct app *a, int64_t now)
 {
     if (!a->saver_active || a->saver_pty.fd < 0)
         return;
-    char bytes[1024];
+    /* 4 KiB matches N_TTY_BUF_SIZE while staying well within the MC_QUEUE/2
+     * (128 KiB) worst-case query reply amplification headroom (~15x). */
+    char bytes[4096];
     int64_t limit = now + 3;
     for (int i = 0; i <= 256; i++) {
         if (a->saver_pty.length > MC_QUEUE / 2) {
@@ -501,7 +504,7 @@ static void read_saver_pty(struct app *a, int64_t now)
             }
             break;
         }
-        if (i == 256 || (i && clock_ms() >= limit))
+        if (i == 256 || (i && (i & 7) == 0 && clock_ms() >= limit))
             break;
         ssize_t n = read(a->saver_pty.fd, bytes, sizeof bytes);
         if (n == 0 || (n < 0 && errno == EIO)) {
@@ -840,12 +843,18 @@ static bool acquire(struct app *a)
 
 static bool loop(struct app *a)
 {
+    bool bus_ready = true;
     while (!a->done) {
-        if (libseat_dispatch(a->seat, 0) < 0 || a->failed)
-            return false;
+        if (bus_ready || a->bus_pending) {
+            bus_ready = false;
+            a->bus_pending = false;
+            if (libseat_dispatch(a->seat, 0) < 0 || a->failed)
+                return false;
+        }
         if (a->enabled && !a->active) {
             if (!acquire(a))
                 return false;
+            bus_ready = true;
             continue;
         }
         int64_t now = clock_ms(), due = earlier(a->stall, INT64_MAX);
@@ -925,8 +934,10 @@ static bool loop(struct app *a)
             ready[events[i].data.u32] |= events[i].events;
         if (ready[BUS] & (EPOLLHUP | EPOLLERR))
             return false;
-        if (ready[BUS])
+        if (ready[BUS]) {
+            bus_ready = true;
             continue;
+        }
         if (ready[SIGNALS]) {
             struct signalfd_siginfo sig;
             if (read(a->signals, &sig, sizeof sig) != sizeof sig)

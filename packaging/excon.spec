@@ -1,7 +1,7 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.0.3
+Version:        1.0.4
 Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
@@ -86,6 +86,13 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Fri Jan 01 2027 Excon Builders <builder@localhost> 1.0.4-1
+- Major DRM rendering, VT parsing, and PTY event-loop CPU optimizations:
+  - Direct register-to-VRAM y-outer streamer (paint_half_runs_to_fb) for blank, upper-half (U+2580), and full-block (U+2588) rows with branch-free SIMD vector stores
+  - Pixel-exact solid Unicode Block Elements (U+2580..U+2590, U+2594..U+259F), direct-mapped 512-entry non-ASCII glyph cache, and smart GSUB/complex-script dirty-span expansion
+  - Compile mc_pixels row renderer, VRAM blitter, load_row_live, and libvterm hot paths (vterm_input_write with CSI_ARGS fast loop, on_text, on_csi, decode_utf8, vterm_state_setpen, lookup_colour, setpenattr, putglyph, putascii) under -O3 with zero -Oz rep movsb/movsl leaks
+  - Raise PTY read buffers to 4 KiB (N_TTY_BUF_SIZE), throttle per-read clock_gettime checks, and dispatch libseat only when BUS is ready or pending
+
 * Wed Dec 30 2026 Excon Builders <builder@localhost> 1.0.3-1
 - Fix libvterm split-chunk UTF-8 corruption after ASCII runs (spurious U+FFFD and relative cursor drift in TUI apps like btop), flush truncated UTF-8 across G0/G2 charset switches, and clear UTF-8 decoder state on hard reset (RIS)
 - Rename ssvr references to exconsaver and document Moon and exconsaver companion extensions

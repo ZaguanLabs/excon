@@ -25,6 +25,7 @@
 
 enum {
     GLYPHS = 1024,
+    UC_CACHE = 512,
     GLYPH_SLAB_INIT = 8192,
     GLYPH_SLAB_MAX = 262144,
     FACES = 28,
@@ -33,6 +34,13 @@ enum {
     PSF_MAX_GLYPHS = 4096,
     PSF_MAP_CAP = 16384,
     PSF_MAP_LIMIT = 8192,
+};
+
+struct uc_slot {
+    uint32_t ch;
+    uint32_t gid;
+    uint16_t slot_plus1;
+    uint8_t face_id, synth, style;
 };
 
 struct glyph {
@@ -89,11 +97,13 @@ struct mc_font {
     int fb_count;
     hb_buffer_t *hb_buf;
     int loaded, pixels, ft_pixels, w, h, baseline, scale;
-    bool has_psf, ft_tried, fb_loaded, any_gsub, any_gsub_latin;
+    bool has_psf, ft_tried, fb_loaded, any_gsub, any_gsub_latin, any_gsub_above255;
+    uint64_t any_gsub_latin1[4];
     char family[128];
     struct psf psf;
     struct glyph *cache;
     int16_t ascii_slot[4][96]; /* direct glyph cache slot for ASCII 0x20..0x7f per style */
+    struct uc_slot uc_cache[UC_CACHE]; /* direct glyph cache for non-ASCII codepoints */
     uint8_t *glyph_slab;
     size_t slab_used, slab_cap;
     uint32_t *band;
@@ -423,6 +433,7 @@ static void reset_glyph_cache(struct mc_font *f)
     if (f->cache)
         memset(f->cache, 0, GLYPHS * sizeof *f->cache);
     memset(f->ascii_slot, -1, sizeof f->ascii_slot);
+    memset(f->uc_cache, 0, sizeof f->uc_cache);
     f->slab_used = 0;
 }
 
@@ -525,25 +536,34 @@ static void ensure_harfbuzz(struct mc_font *f, int fid)
     hb_ot_layout_collect_lookups(hbface, HB_OT_TAG_GSUB, NULL, NULL, feats, lookups);
     hb_codepoint_t li = HB_SET_VALUE_INVALID;
     while (hb_set_next(lookups, &li))
-        hb_ot_layout_lookup_collect_glyphs(hbface, HB_OT_TAG_GSUB, li, NULL, inputs, NULL, NULL);
+        hb_ot_layout_lookup_collect_glyphs(hbface, HB_OT_TAG_GSUB, li, inputs, inputs, inputs,
+                                           NULL);
 
-    unsigned latin_hits = 0;
-    for (unsigned cp = 0x20; cp < 256; cp++) {
-        FT_UInt g = cp < 0x80 ? fi->ascii_gid[cp - 0x20] : FT_Get_Char_Index(fi->ft, cp);
-        if (g && hb_set_has(inputs, g)) {
+    unsigned latin_hits = 0, above255_hits = 0;
+    FT_UInt g = 0;
+    for (FT_ULong cp = FT_Get_First_Char(fi->ft, &g); g; cp = FT_Get_Next_Char(fi->ft, cp, &g)) {
+        if (!hb_set_has(inputs, g))
+            continue;
+        if (cp < 256) {
             fi->gsub_latin1[cp >> 6] |= 1ULL << (cp & 63);
             latin_hits++;
+        } else {
+            above255_hits++;
         }
     }
-    fi->gsub_above255 = hb_set_get_population(inputs) > latin_hits ? 1 : 0;
+    fi->gsub_above255 = above255_hits > 0 ? 1 : 0;
     hb_set_destroy(inputs);
     hb_set_destroy(lookups);
 
     hb_ft_font_set_load_flags(hf, FT_LOAD_NO_BITMAP);
     fi->hb = hf;
     fi->hb_state = 2;
+    for (int w = 0; w < 4; w++)
+        f->any_gsub_latin1[w] |= fi->gsub_latin1[w];
     if (latin_hits)
         f->any_gsub_latin = true;
+    if (fi->gsub_above255)
+        f->any_gsub_above255 = true;
     if (latin_hits || fi->gsub_above255)
         f->any_gsub = true;
 }
@@ -1460,6 +1480,7 @@ static struct glyph *lookup(struct mc_font *f, uint32_t ch, unsigned style)
         if (!init_freetype(f, "monospace", (f->h * 4) / 5, false))
             return NULL;
     }
+    size_t uc_idx = 0;
     if (ch >= 0x20 && ch < 0x80) {
         int16_t cached = f->ascii_slot[s][ch - 0x20];
         if (cached >= 0 && f->cache) {
@@ -1470,44 +1491,77 @@ static struct glyph *lookup(struct mc_font *f, uint32_t ch, unsigned style)
                 g->synth == f->styles[s].synth)
                 return g;
         }
+    } else if (ch >= 0x80) {
+        uc_idx = (((size_t)ch * 2654435761u) ^ ((size_t)s * 2246822519u)) & (UC_CACHE - 1);
+        const struct uc_slot *u = &f->uc_cache[uc_idx];
+        if (u->slot_plus1 && u->ch == ch && u->style == (uint8_t)s && f->cache) {
+            struct glyph *g = &f->cache[u->slot_plus1 - 1];
+            if ((g->h || g->w == 0xff) && g->gid == u->gid && g->face_id == u->face_id &&
+                g->synth == u->synth)
+                return g;
+        }
     }
     int primary_fid = ensure_style_face(f, s);
+    int slot = -1;
+    struct glyph *g = NULL;
     FT_UInt gid = (ch >= 0x20 && ch < 0x80) ? f->faces[primary_fid].ascii_gid[ch - 0x20]
                                             : FT_Get_Char_Index(f->faces[primary_fid].ft, ch);
     if (gid) {
-        int slot = -1;
-        struct glyph *g = render_glyph(f, primary_fid, gid, f->styles[s].synth, &slot);
+        g = render_glyph(f, primary_fid, gid, f->styles[s].synth, &slot);
         if (g && ch >= 0x20 && ch < 0x80 && slot >= 0)
             f->ascii_slot[s][ch - 0x20] = (int16_t)slot;
-        return g;
+    } else {
+        for (int i = 0; i < f->loaded; i++) {
+            if (i == primary_fid)
+                continue;
+            gid = (ch >= 0x20 && ch < 0x80) ? f->faces[i].ascii_gid[ch - 0x20]
+                                            : FT_Get_Char_Index(f->faces[i].ft, ch);
+            if (gid) {
+                g = render_glyph(f, i, gid, s, &slot);
+                break;
+            }
+        }
+        if (!g) {
+            int fb = load_fallback(f, ch, &gid);
+            if (fb >= 0)
+                g = render_glyph(f, fb, gid, s, &slot);
+        }
+        if (!g) {
+            gid = FT_Get_Char_Index(f->faces[primary_fid].ft, 0xfffd);
+            g = render_glyph(f, primary_fid, gid, f->styles[s].synth, &slot);
+        }
     }
-    for (int i = 0; i < f->loaded; i++) {
-        if (i == primary_fid)
-            continue;
-        gid = (ch >= 0x20 && ch < 0x80) ? f->faces[i].ascii_gid[ch - 0x20]
-                                        : FT_Get_Char_Index(f->faces[i].ft, ch);
-        if (gid)
-            return render_glyph(f, i, gid, s, NULL);
-    }
-    int fb = load_fallback(f, ch, &gid);
-    if (fb >= 0)
-        return render_glyph(f, fb, gid, s, NULL);
-    gid = FT_Get_Char_Index(f->faces[primary_fid].ft, 0xfffd);
-    return render_glyph(f, primary_fid, gid, f->styles[s].synth, NULL);
-}
-
-static inline uint32_t rgb(const uint8_t *v)
-{
-    return ((uint32_t)v[0] << 16) | ((uint32_t)v[1] << 8) | v[2];
+    if (g && ch >= 0x80 && slot >= 0)
+        f->uc_cache[uc_idx] = (struct uc_slot){
+            .ch = ch,
+            .gid = g->gid,
+            .slot_plus1 = (uint16_t)(slot + 1),
+            .face_id = g->face_id,
+            .synth = g->synth,
+            .style = (uint8_t)s,
+        };
+    return g;
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
-#define MC_HOT __attribute__((hot, noinline, optimize("O3")))
+#define MC_HOT __attribute__((hot, noinline, optimize("O3", "no-tree-loop-distribute-patterns")))
+#define MC_INLINE static inline __attribute__((always_inline))
 #elif defined(__GNUC__)
 #define MC_HOT __attribute__((hot, noinline))
+#define MC_INLINE static inline __attribute__((always_inline))
 #else
 #define MC_HOT
+#define MC_INLINE static inline
 #endif
+
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint32_t mc_v4u32 __attribute__((vector_size(16), aligned(4), __may_alias__));
+#endif
+
+MC_INLINE uint32_t rgb(const uint8_t *v)
+{
+    return ((uint32_t)v[0] << 16) | ((uint32_t)v[1] << 8) | v[2];
+}
 
 static MC_HOT void fill_box(uint32_t *dst, int stride, int width, int height, uint32_t bg, uint32_t fg,
                             bool underline)
@@ -1517,6 +1571,226 @@ static MC_HOT void fill_box(uint32_t *dst, int stride, int width, int height, ui
         uint32_t *line = dst + (size_t)y * (size_t)stride;
         for (int x = 0; x < width; x++)
             line[x] = fill;
+    }
+}
+
+MC_INLINE bool is_solid_block(uint32_t ch)
+{
+    return (ch >= 0x2580u && ch <= 0x2590u) || (ch >= 0x2594u && ch <= 0x259fu);
+}
+
+static MC_HOT void paint_block_span(uint32_t ch, uint32_t fg, uint32_t bg, bool underline,
+                                    uint32_t *dst, int stride, int cell_w, int count, int h)
+{
+    int ul_y = underline ? h - 2 : -1;
+    if (ch == 0x2588u) {
+        int total_w = cell_w * count;
+        for (int y = 0; y < h; y++) {
+            uint32_t *line = dst + (size_t)y * (size_t)stride;
+            for (int x = 0; x < total_w; x++)
+                line[x] = fg;
+        }
+        return;
+    }
+    if (ch == 0x2580u || (ch >= 0x2581u && ch <= 0x2587u) || ch == 0x2594u) {
+        int total_w = cell_w * count;
+        int split;
+        uint32_t top_c, bot_c;
+        if (ch == 0x2580u) {
+            split = h / 2;
+            top_c = fg;
+            bot_c = bg;
+        } else if (ch == 0x2594u) {
+            split = (h + 4) / 8;
+            if (split < 1)
+                split = 1;
+            top_c = fg;
+            bot_c = bg;
+        } else {
+            int k = (int)(ch - 0x2580u);
+            split = h - (h * k + 4) / 8;
+            top_c = bg;
+            bot_c = fg;
+        }
+        for (int y = 0; y < split; y++) {
+            uint32_t c = (y == ul_y) ? fg : top_c;
+            uint32_t *line = dst + (size_t)y * (size_t)stride;
+            for (int x = 0; x < total_w; x++)
+                line[x] = c;
+        }
+        for (int y = split; y < h; y++) {
+            uint32_t c = (y == ul_y) ? fg : bot_c;
+            uint32_t *line = dst + (size_t)y * (size_t)stride;
+            for (int x = 0; x < total_w; x++)
+                line[x] = c;
+        }
+        return;
+    }
+    if ((ch >= 0x2589u && ch <= 0x2590u) || ch == 0x2595u) {
+        int split_x;
+        uint32_t left_c, right_c;
+        if (ch == 0x2590u) {
+            split_x = (cell_w * 4 + 4) / 8;
+            left_c = bg;
+            right_c = fg;
+        } else if (ch == 0x2595u) {
+            int rw = (cell_w + 4) / 8;
+            if (rw < 1)
+                rw = 1;
+            split_x = cell_w - rw;
+            left_c = bg;
+            right_c = fg;
+        } else {
+            int n = (int)(0x2590u - ch);
+            split_x = (cell_w * n + 4) / 8;
+            left_c = fg;
+            right_c = bg;
+        }
+        for (int y = 0; y < h; y++) {
+            uint32_t *row = dst + (size_t)y * (size_t)stride;
+            if (y == ul_y) {
+                int total_w = cell_w * count;
+                for (int x = 0; x < total_w; x++)
+                    row[x] = fg;
+                continue;
+            }
+            for (int k = 0; k < count; k++) {
+                uint32_t *line = row + (size_t)k * (size_t)cell_w;
+                for (int x = 0; x < split_x; x++)
+                    line[x] = left_c;
+                for (int x = split_x; x < cell_w; x++)
+                    line[x] = right_c;
+            }
+        }
+        return;
+    }
+    /* Quadrant blocks U+2596..U+259F: bit0=UL, bit1=UR, bit2=LL, bit3=LR */
+    static const uint8_t quad[10] = {4, 8, 1, 13, 9, 7, 11, 2, 6, 14};
+    uint8_t m = quad[ch - 0x2596u];
+    int sx = cell_w / 2, sy = h / 2;
+    uint32_t ul = (m & 1) ? fg : bg, ur = (m & 2) ? fg : bg;
+    uint32_t ll = (m & 4) ? fg : bg, lr = (m & 8) ? fg : bg;
+    for (int y = 0; y < h; y++) {
+        uint32_t *row = dst + (size_t)y * (size_t)stride;
+        if (y == ul_y) {
+            int total_w = cell_w * count;
+            for (int x = 0; x < total_w; x++)
+                row[x] = fg;
+            continue;
+        }
+        uint32_t lc = y < sy ? ul : ll, rc = y < sy ? ur : lr;
+        for (int k = 0; k < count; k++) {
+            uint32_t *line = row + (size_t)k * (size_t)cell_w;
+            for (int x = 0; x < sx; x++)
+                line[x] = lc;
+            for (int x = sx; x < cell_w; x++)
+                line[x] = rc;
+        }
+    }
+}
+
+struct row_span {
+    uint32_t x0;
+    uint32_t band_x;
+    uint32_t active_px;
+    uint32_t tail_px;
+};
+
+struct half_run {
+    uint32_t x0;
+    uint32_t px;
+    uint32_t top;
+    uint32_t bot;
+};
+
+/* Branch-free vector fill for WC PCIe framebuffers: bursts 64-byte chunks for
+ * long runs and uses an overlapping 16-byte tail for short cell spans (>= 4px)
+ * so there are zero scalar 4B/8B alignment branches and zero -Oz rep stos. */
+MC_INLINE void fill_wc_u32(uint32_t *restrict dst, size_t px, uint32_t color)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    if (px >= 4) {
+        mc_v4u32 v = {color, color, color, color};
+        size_t i = 0;
+        for (; i + 16 < px; i += 16) {
+            *(mc_v4u32 *)(dst + i + 0) = v;
+            *(mc_v4u32 *)(dst + i + 4) = v;
+            *(mc_v4u32 *)(dst + i + 8) = v;
+            *(mc_v4u32 *)(dst + i + 12) = v;
+        }
+        for (; i + 4 < px; i += 4)
+            *(mc_v4u32 *)(dst + i) = v;
+        *(mc_v4u32 *)(dst + px - 4) = v;
+        return;
+    }
+#endif
+    for (size_t i = 0; i < px; i++)
+        dst[i] = color;
+}
+
+/* Branch-free vector stream for WC PCIe framebuffers: zero alignment branches,
+ * zero -Oz rep movsb, zero GOT memcpy call overhead. */
+MC_INLINE void copy_wc_pixels(uint32_t *restrict dst, const uint32_t *restrict src, size_t px)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    if (px >= 4) {
+        size_t i = 0;
+        for (; i + 16 < px; i += 16) {
+            mc_v4u32 v0 = *(const mc_v4u32 *)(src + i + 0);
+            mc_v4u32 v1 = *(const mc_v4u32 *)(src + i + 4);
+            mc_v4u32 v2 = *(const mc_v4u32 *)(src + i + 8);
+            mc_v4u32 v3 = *(const mc_v4u32 *)(src + i + 12);
+            *(mc_v4u32 *)(dst + i + 0) = v0;
+            *(mc_v4u32 *)(dst + i + 4) = v1;
+            *(mc_v4u32 *)(dst + i + 8) = v2;
+            *(mc_v4u32 *)(dst + i + 12) = v3;
+        }
+        for (; i + 4 < px; i += 4)
+            *(mc_v4u32 *)(dst + i) = *(const mc_v4u32 *)(src + i);
+        *(mc_v4u32 *)(dst + px - 4) = *(const mc_v4u32 *)(src + px - 4);
+        return;
+    }
+#endif
+    for (size_t i = 0; i < px; i++)
+        dst[i] = src[i];
+}
+
+/* Direct register-to-VRAM y-outer scanline streamer for rows made solely of
+ * blanks, U+2580 upper half blocks, and U+2588 full blocks: zero f->band
+ * writes/reads and zero L1d evictions while streaming left-to-right. */
+static MC_HOT void paint_half_runs_to_fb(uint32_t *restrict dst_fb, size_t fb_stride,
+                                         const struct half_run *restrict runs, int nruns, int h)
+{
+    int half_h = h / 2;
+    for (int y = 0; y < half_h; y++) {
+        uint32_t *fb_row = dst_fb + (size_t)y * fb_stride;
+        for (int i = 0; i < nruns; i++)
+            fill_wc_u32(fb_row + runs[i].x0, runs[i].px, runs[i].top);
+    }
+    for (int y = half_h; y < h; y++) {
+        uint32_t *fb_row = dst_fb + (size_t)y * fb_stride;
+        for (int i = 0; i < nruns; i++)
+            fill_wc_u32(fb_row + runs[i].x0, runs[i].px, runs[i].bot);
+    }
+}
+
+static MC_HOT void blit_row_spans_to_fb(uint32_t *restrict dst_fb, size_t fb_stride,
+                                        const uint32_t *restrict band, size_t packed_px,
+                                        const uint32_t *restrict bg_line,
+                                        const struct row_span *restrict spans, int nspans, int h)
+{
+    for (int y = 0; y < h; y++) {
+        uint32_t *fb_row = dst_fb + (size_t)y * fb_stride;
+        const uint32_t *band_row = band + (size_t)y * packed_px;
+        for (int i = 0; i < nspans; i++) {
+            size_t x0 = spans[i].x0;
+            size_t apx = spans[i].active_px;
+            size_t tpx = spans[i].tail_px;
+            if (apx)
+                copy_wc_pixels(fb_row + x0, band_row + spans[i].band_x, apx);
+            if (tpx)
+                copy_wc_pixels(fb_row + x0 + apx, bg_line + x0 + apx, tpx);
+        }
     }
 }
 
@@ -1630,12 +1904,12 @@ static void paint(struct mc_font *f, const struct mc_cell *cell, uint32_t *dst, 
     }
 }
 
-static inline bool cell_nonblank(const struct mc_cell *c)
+MC_INLINE bool cell_nonblank(const struct mc_cell *c)
 {
     return c->width > 0 && c->chars[0] != 0 && !(c->chars[0] == ' ' && !c->chars[1]);
 }
 
-static inline bool cell_default_blank(const struct mc_cell *c)
+MC_INLINE bool cell_default_blank(const struct mc_cell *c)
 {
     return c->width == 1 && (!c->chars[0] || (c->chars[0] == ' ' && !c->chars[1])) &&
            !c->underline &&
@@ -1643,7 +1917,7 @@ static inline bool cell_default_blank(const struct mc_cell *c)
                        : (c->bg[0] == 17 && c->bg[1] == 17 && c->bg[2] == 17));
 }
 
-static inline bool same_run_style(const struct mc_cell *a, const struct mc_cell *b)
+MC_INLINE bool same_run_style(const struct mc_cell *a, const struct mc_cell *b)
 {
     return a->bold == b->bold && a->italic == b->italic && a->reverse == b->reverse &&
            a->underline == b->underline && !memcmp(a->fg, b->fg, 3) && !memcmp(a->bg, b->bg, 3);
@@ -1666,6 +1940,32 @@ static inline bool cell_in_face(const struct face_info *fi, const struct mc_cell
     return true;
 }
 
+MC_INLINE bool is_complex_script(uint32_t ch)
+{
+    if (ch < 0x0590u)
+        return false;
+    /* General symbols, box drawing, block elements, geometric shapes, and
+     * Braille (U+2000..U+2BFF excluding ZWJ/ZWNJ and combining symbol marks)
+     * are standalone cells without complex script shaping. */
+    if (ch >= 0x2000u && ch <= 0x2bffu)
+        return ch == 0x200cu || ch == 0x200du || (ch >= 0x20d0u && ch <= 0x20ffu);
+    return true;
+}
+
+MC_INLINE bool cell_may_shape(const struct mc_font *f, const struct mc_cell *c)
+{
+    if (c->width != 1 || !c->chars[0] || c->chars[0] == ' ')
+        return false;
+    if (c->chars[1])
+        return true;
+    uint32_t ch = c->chars[0];
+    if (is_solid_block(ch))
+        return false;
+    if (ch < 256u)
+        return (f->any_gsub_latin1[ch >> 6] & (1ULL << (ch & 63))) != 0;
+    return f->any_gsub_above255 || is_complex_script(ch);
+}
+
 static bool run_needs_shaping(const struct face_info *fi, const struct mc_cell *cells, int len)
 {
     for (int k = 0; k < len; k++) {
@@ -1675,7 +1975,7 @@ static bool run_needs_shaping(const struct face_info *fi, const struct mc_cell *
         if (ch < 256) {
             if (fi->gsub_latin1[ch >> 6] & (1ULL << (ch & 63)))
                 return true;
-        } else if (ch >= 0x0590 || fi->gsub_above255) {
+        } else if (fi->gsub_above255 || is_complex_script(ch)) {
             return true;
         }
     }
@@ -1763,48 +2063,415 @@ static bool ensure_bg_line(struct mc_font *f, size_t fb_stride, uint32_t width, 
     return true;
 }
 
-static inline bool cell_eq(const struct mc_cell *a, const struct mc_cell *b)
+MC_INLINE bool cell_eq(const struct mc_cell *a, const struct mc_cell *b)
 {
+#if defined(__GNUC__) || defined(__clang__)
+    mc_v4u32 d = (*(const mc_v4u32 *)a ^ *(const mc_v4u32 *)b) |
+                 (*((const mc_v4u32 *)a + 1) ^ *((const mc_v4u32 *)b + 1));
+    return (d[0] | d[1] | d[2] | d[3]) == 0;
+#else
     uint64_t x[4], y[4];
     memcpy(x, a, 32);
     memcpy(y, b, 32);
     return ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) == 0;
+#endif
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-static __attribute__((hot, noinline, optimize("O2"))) bool
-#elif defined(__GNUC__)
-static __attribute__((hot, noinline)) bool
-#else
-static bool
-#endif
-diff_row_fast(const struct mc_cell *src, struct mc_cell *dst, int cols,
-                                 int cur_col, bool check_nonlatin, bool *dirty, int *first_dirty,
-                                 int *last_dirty, bool *need_expand)
+MC_INLINE void cell_copy(struct mc_cell *dst, const struct mc_cell *src)
 {
-    bool any = false;
-    int f = cols, l = -1;
-    for (int col = 0; col < cols; col++) {
-        struct mc_cell c = src[col];
-        if (col == cur_col)
-            c.reverse = !c.reverse;
-        if (!cell_eq(&c, dst + col)) {
-            if (check_nonlatin && (c.chars[0] >= 256 || dst[col].chars[0] >= 256 || c.chars[1] ||
-                                   dst[col].chars[1]))
-                *need_expand = true;
-            dst[col] = c;
-            dirty[col] = true;
-            any = true;
-            if (col < f)
-                f = col;
-            l = col;
-        } else {
-            dirty[col] = false;
+#if defined(__GNUC__) || defined(__clang__)
+    mc_v4u32 v0 = *(const mc_v4u32 *)src;
+    mc_v4u32 v1 = *((const mc_v4u32 *)src + 1);
+    *(mc_v4u32 *)dst = v0;
+    *((mc_v4u32 *)dst + 1) = v1;
+#else
+    *dst = *src;
+#endif
+}
+
+MC_INLINE bool diff_row_fast(const struct mc_font *f, const struct mc_cell *restrict src,
+                             struct mc_cell *restrict dst, int cols, int cur_col,
+                             bool check_expand, uint8_t *restrict dirty, int *first_dirty,
+                             int *last_dirty, bool *need_expand, bool *has_wide)
+{
+    bool any = false, expand = false, wide = false;
+    int first = cols, last = -1;
+    if (cur_col < 0) {
+        for (int col = 0; col < cols; col++) {
+            if (!cell_eq(&src[col], &dst[col])) {
+                if (check_expand && (cell_may_shape(f, &dst[col]) || cell_may_shape(f, &src[col])))
+                    expand = true;
+                if (dst[col].width != 1 || src[col].width != 1)
+                    wide = true;
+                cell_copy(&dst[col], &src[col]);
+                dirty[col] = 2;
+                any = true;
+                if (col < first)
+                    first = col;
+                last = col;
+            } else {
+                dirty[col] = 0;
+            }
+        }
+    } else {
+        for (int col = 0; col < cols; col++) {
+            struct mc_cell c;
+            cell_copy(&c, &src[col]);
+            if (col == cur_col)
+                c.reverse = !c.reverse;
+            if (!cell_eq(&c, &dst[col])) {
+                if (check_expand && (cell_may_shape(f, &dst[col]) || cell_may_shape(f, &c)))
+                    expand = true;
+                if (dst[col].width != 1 || c.width != 1)
+                    wide = true;
+                cell_copy(&dst[col], &c);
+                dirty[col] = 2;
+                any = true;
+                if (col < first)
+                    first = col;
+                last = col;
+            } else {
+                dirty[col] = 0;
+            }
         }
     }
-    *first_dirty = f;
-    *last_dirty = l;
+    *first_dirty = first;
+    *last_dirty = last;
+    *need_expand = expand;
+    *has_wide = wide;
     return any;
+}
+
+MC_INLINE void fill_u32_run(uint32_t *restrict dst, int n, uint32_t color)
+{
+    for (int x = 0; x < n; x++)
+        dst[x] = color;
+}
+
+static MC_HOT bool render_rows_hot(struct mc_font *f, const struct mc_frame *frame,
+                                   struct mc_frame *cache, uint32_t *pixels, uint32_t width,
+                                   size_t fb_stride, size_t grid_w, bool fresh)
+{
+    const int cols = frame->cols;
+    const int rows = frame->rows;
+    const int fw = f->w;
+    const int fh = f->h;
+    const int half_h = fh / 2;
+    const size_t row_bytes = (size_t)cols * sizeof(struct mc_cell);
+    const bool check_expand = !f->has_psf;
+
+    if (!fresh && !f->has_psf && f->loaded > 0 && f->faces[0].hb_state == 0)
+        ensure_harfbuzz(f, 0);
+
+    for (int row = 0; row < rows; row++) {
+        int base = row * cols;
+        bool cur_row = frame->cursor && row == frame->cursor_row;
+        bool old_cur_row = !fresh && cache->cursor && row == cache->cursor_row;
+        const struct mc_cell *src = frame->cells + base;
+        struct mc_cell *dst = cache->cells + base;
+        if (!fresh && !cur_row && !old_cur_row && memcmp(src, dst, row_bytes) == 0)
+            continue;
+
+        uint8_t dirty[MC_MAX_COLS];
+        bool any = false, need_expand = false, has_wide = false;
+        int first_dirty = cols, last_dirty = -1;
+        if (fresh) {
+            memcpy(dst, src, row_bytes);
+            if (cur_row && frame->cursor_col >= 0 && frame->cursor_col < cols)
+                dst[frame->cursor_col].reverse = !dst[frame->cursor_col].reverse;
+            memset(dirty, 2, (size_t)cols);
+            any = true;
+            first_dirty = 0;
+            last_dirty = cols - 1;
+        } else {
+            int cur_col = cur_row ? frame->cursor_col : -1;
+            any = diff_row_fast(f, src, dst, cols, cur_col, check_expand, dirty, &first_dirty,
+                                &last_dirty, &need_expand, &has_wide);
+        }
+        if (!any)
+            continue;
+        /* Expand dirty spans only across neighboring cells that can actually
+         * participate in GSUB/complex shaping so partial edits and cursor
+         * motion cleanly break/reform ligatures without smearing unrelated
+         * TUI/block/Braille cells across the row. */
+        if (need_expand) {
+            for (int col = first_dirty; col < cols - 1; col++) {
+                if (!dirty[col] || dirty[col + 1])
+                    continue;
+                if (cell_may_shape(f, &dst[col + 1]) &&
+                    (dirty[col] == 2 || same_run_style(&dst[col], &dst[col + 1]))) {
+                    dirty[col + 1] = 1;
+                    if (col + 1 > last_dirty)
+                        last_dirty = col + 1;
+                }
+            }
+            for (int col = last_dirty; col > 0; col--) {
+                if (!dirty[col] || dirty[col - 1])
+                    continue;
+                if (cell_may_shape(f, &dst[col - 1]) &&
+                    (dirty[col] == 2 || same_run_style(&dst[col], &dst[col - 1]))) {
+                    dirty[col - 1] = 1;
+                    if (col - 1 < first_dirty)
+                        first_dirty = col - 1;
+                }
+            }
+        }
+        /* Keep wide-character cell pairs intact across partial updates. */
+        if (has_wide) {
+            for (int col = first_dirty; col <= last_dirty; col++) {
+                if (!dirty[col])
+                    continue;
+                if (!dst[col].width && col > 0) {
+                    dirty[col - 1] = 1;
+                    if (col - 1 < first_dirty)
+                        first_dirty = col - 1;
+                }
+                if (dst[col].width == 2 && col + 1 < cols) {
+                    dirty[col + 1] = 1;
+                    if (col + 1 > last_dirty)
+                        last_dirty = col + 1;
+                }
+            }
+        }
+
+        /* Fast path: when every dirty cell on this row is a plain blank, U+2580
+         * upper-half block, or U+2588 full block without underline, stream
+         * directly from XMM registers in y-outer left-to-right order (zero
+         * f->band traffic and zero L1d evictions). */
+        if (!f->has_psf && !has_wide) {
+            struct half_run runs[MC_MAX_COLS + 2];
+            int nruns = 0;
+            bool all_half = true;
+            for (int c = first_dirty; c <= last_dirty; c++) {
+                if (!dirty[c])
+                    continue;
+                const struct mc_cell *cell = &dst[c];
+                if (cell->width != 1 || cell->underline) {
+                    all_half = false;
+                    break;
+                }
+                uint32_t top_c, bot_c;
+                if (!cell_nonblank(cell)) {
+                    uint32_t bg = rgb(cell->reverse ? cell->fg : cell->bg);
+                    top_c = bg;
+                    bot_c = bg;
+                } else if (!cell->chars[1] && cell->chars[0] == 0x2580u) {
+                    top_c = rgb(cell->reverse ? cell->bg : cell->fg);
+                    bot_c = rgb(cell->reverse ? cell->fg : cell->bg);
+                } else if (!cell->chars[1] && cell->chars[0] == 0x2588u) {
+                    uint32_t fg = rgb(cell->reverse ? cell->bg : cell->fg);
+                    top_c = fg;
+                    bot_c = fg;
+                } else {
+                    all_half = false;
+                    break;
+                }
+                uint32_t x0 = (uint32_t)((size_t)c * (size_t)fw);
+                if (nruns > 0 && runs[nruns - 1].x0 + runs[nruns - 1].px == x0 &&
+                    runs[nruns - 1].top == top_c && runs[nruns - 1].bot == bot_c) {
+                    runs[nruns - 1].px += (uint32_t)fw;
+                } else {
+                    runs[nruns++] = (struct half_run){
+                        .x0 = x0,
+                        .px = (uint32_t)fw,
+                        .top = top_c,
+                        .bot = bot_c,
+                    };
+                }
+            }
+            if (all_half) {
+                if (grid_w < fb_stride &&
+                    (fresh || (first_dirty == 0 && last_dirty == cols - 1))) {
+                    bool full_span = true;
+                    if (!fresh) {
+                        for (int c = 0; c < cols; c++) {
+                            if (!dirty[c]) {
+                                full_span = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (full_span) {
+                        if (grid_w < (size_t)width) {
+                            uint32_t mx = (uint32_t)grid_w;
+                            uint32_t mpx = (uint32_t)((size_t)width - grid_w);
+                            if (nruns > 0 && runs[nruns - 1].x0 + runs[nruns - 1].px == mx &&
+                                runs[nruns - 1].top == 0x111111u &&
+                                runs[nruns - 1].bot == 0x111111u) {
+                                runs[nruns - 1].px += mpx;
+                            } else {
+                                runs[nruns++] = (struct half_run){
+                                    .x0 = mx,
+                                    .px = mpx,
+                                    .top = 0x111111u,
+                                    .bot = 0x111111u,
+                                };
+                            }
+                        }
+                        if ((size_t)width < fb_stride) {
+                            runs[nruns++] = (struct half_run){
+                                .x0 = width,
+                                .px = (uint32_t)(fb_stride - (size_t)width),
+                                .top = 0,
+                                .bot = 0,
+                            };
+                        }
+                    }
+                }
+                if (nruns) {
+                    size_t row_y = (size_t)row * (size_t)fh;
+                    paint_half_runs_to_fb(pixels + row_y * fb_stride, fb_stride, runs, nruns, fh);
+                }
+                continue;
+            }
+        }
+
+        /* Collect all dirty spans for this row so we render them into the
+         * L2-resident row band and then stream scanline-by-scanline (y-outer,
+         * span-inner) left-to-right into WC PCIe VRAM. */
+        struct row_span spans[MC_MAX_COLS];
+        uint16_t span_c0[MC_MAX_COLS], span_aend[MC_MAX_COLS];
+        int nspans = 0;
+        size_t packed_px = 0;
+        int col = first_dirty;
+        while (col <= last_dirty) {
+            if (!dirty[col]) {
+                col++;
+                continue;
+            }
+            int c0 = col;
+            while (col <= last_dirty && dirty[col])
+                col++;
+            int c1 = col;
+
+            int active_end = c1;
+            while (active_end > c0 && cell_default_blank(&dst[active_end - 1]))
+                active_end--;
+
+            size_t x0 = (size_t)c0 * (size_t)fw;
+            size_t active_px = (size_t)(active_end - c0) * (size_t)fw;
+            size_t span_end_px = (c0 == 0 && c1 == cols)                     ? fb_stride
+                                 : (c1 == cols && grid_w < fb_stride && fresh) ? fb_stride
+                                                                               : (size_t)c1 * (size_t)fw;
+            size_t tail_px = span_end_px > x0 + active_px ? span_end_px - (x0 + active_px) : 0;
+
+            spans[nspans] = (struct row_span){
+                .x0 = (uint32_t)x0,
+                .band_x = (uint32_t)packed_px,
+                .active_px = (uint32_t)active_px,
+                .tail_px = (uint32_t)tail_px,
+            };
+            span_c0[nspans] = (uint16_t)c0;
+            span_aend[nspans] = (uint16_t)active_end;
+            packed_px += active_px;
+            nspans++;
+        }
+
+        if (packed_px) {
+            if (!ensure_band(f, packed_px * (size_t)fh))
+                return false;
+            int stride = (int)packed_px;
+            for (int si = 0; si < nspans; si++) {
+                int c0 = span_c0[si], active_end = span_aend[si];
+                if (active_end <= c0)
+                    continue;
+                uint32_t *out = f->band + spans[si].band_x;
+                for (int c = c0; c < active_end;) {
+                    /* Coalesce runs of identical blank cells into a single fill_box. */
+                    if (dst[c].width == 1 && !cell_nonblank(&dst[c])) {
+                        int b1 = c + 1;
+                        while (b1 < active_end && dst[b1].width == 1 && !cell_nonblank(&dst[b1]) &&
+                               same_run_style(&dst[c], &dst[b1]))
+                            b1++;
+                        uint32_t fg = rgb(dst[c].reverse ? dst[c].bg : dst[c].fg);
+                        uint32_t bg = rgb(dst[c].reverse ? dst[c].fg : dst[c].bg);
+                        int run_w = (b1 - c) * fw;
+                        uint32_t *base_out = out + (size_t)(c - c0) * (size_t)fw;
+                        if (!dst[c].underline) {
+                            for (int y = 0; y < fh; y++)
+                                fill_u32_run(base_out + (size_t)y * (size_t)stride, run_w, bg);
+                        } else {
+                            fill_box(base_out, stride, run_w, fh, bg, fg, true);
+                        }
+                        c = b1;
+                        continue;
+                    }
+                    /* Direct pixel-exact rendering for solid Unicode Block Elements
+                     * (U+2580..U+2590, U+2594..U+259F): zero double-fill, zero cmap
+                     * lookup, zero alpha-blending, and seamless tiling at all sizes. */
+                    if (!f->has_psf && dst[c].width == 1 && !dst[c].chars[1] &&
+                        is_solid_block(dst[c].chars[0])) {
+                        uint32_t ch = dst[c].chars[0];
+                        int b1 = c + 1;
+                        while (b1 < active_end && dst[b1].width == 1 && !dst[b1].chars[1] &&
+                               dst[b1].chars[0] == ch && same_run_style(&dst[c], &dst[b1]))
+                            b1++;
+                        uint32_t fg = rgb(dst[c].reverse ? dst[c].bg : dst[c].fg);
+                        uint32_t bg = rgb(dst[c].reverse ? dst[c].fg : dst[c].bg);
+                        uint32_t *base_out = out + (size_t)(c - c0) * (size_t)fw;
+                        if (ch == 0x2580u && !dst[c].underline) {
+                            int run_w = (b1 - c) * fw;
+                            for (int y = 0; y < half_h; y++)
+                                fill_u32_run(base_out + (size_t)y * (size_t)stride, run_w, fg);
+                            for (int y = half_h; y < fh; y++)
+                                fill_u32_run(base_out + (size_t)y * (size_t)stride, run_w, bg);
+                        } else {
+                            paint_block_span(ch, fg, bg, dst[c].underline != 0, base_out, stride,
+                                             fw, b1 - c, fh);
+                        }
+                        c = b1;
+                        continue;
+                    }
+                    if (!f->has_psf && c + 1 < active_end && dst[c].width == 1 &&
+                        cell_nonblank(&dst[c]) && same_run_style(&dst[c], &dst[c + 1])) {
+                        unsigned s = (unsigned)dst[c].bold | ((unsigned)dst[c].italic << 1);
+                        int fid = ensure_style_face(f, s);
+                        ensure_harfbuzz(f, fid);
+                        struct face_info *fi = &f->faces[fid];
+                        if (fi->hb_state == 2 && cell_may_shape(f, &dst[c]) &&
+                            cell_in_face(fi, &dst[c])) {
+                            int r1 = c + 1;
+                            while (r1 < active_end && same_run_style(&dst[c], &dst[r1]) &&
+                                   !(!dst[r1].chars[1] && is_solid_block(dst[r1].chars[0])) &&
+                                   cell_in_face(fi, &dst[r1]))
+                                r1++;
+                            if (r1 - c >= 2) {
+                                if (run_needs_shaping(fi, dst + c, r1 - c)) {
+                                    paint_shaped_run(f, dst + c, r1 - c, s, fid,
+                                                     out + (size_t)(c - c0) * (size_t)fw, stride);
+                                } else {
+                                    for (int k = c; k < r1; k++)
+                                        paint(f, &dst[k], out + (size_t)(k - c0) * (size_t)fw,
+                                              stride, fw);
+                                }
+                                c = r1;
+                                continue;
+                            }
+                        }
+                    }
+                    if (!dst[c].width && c > c0 && dst[c - 1].width == 2) {
+                        c++;
+                        continue;
+                    }
+                    int span = dst[c].width == 2 && c + 1 < cols ? 2 : 1;
+                    if (c + span > active_end)
+                        span = active_end - c;
+                    struct mc_cell cell = dst[c];
+                    if (!cell.width)
+                        memset(cell.chars, 0, sizeof cell.chars);
+                    paint(f, &cell, out + (size_t)(c - c0) * (size_t)fw, stride, span * fw);
+                    c++;
+                }
+            }
+        }
+
+        if (nspans) {
+            size_t row_y = (size_t)row * (size_t)fh;
+            blit_row_spans_to_fb(pixels + row_y * fb_stride, fb_stride, f->band, packed_px,
+                                 f->bg_line, spans, nspans, fh);
+        }
+    }
+    return true;
 }
 
 bool mc_pixels(struct mc_font *f, const struct mc_frame *frame, struct mc_frame *cache,
@@ -1834,175 +2501,9 @@ bool mc_pixels(struct mc_font *f, const struct mc_frame *frame, struct mc_frame 
 
     size_t grid_w = (size_t)frame->cols * (size_t)f->w;
     size_t grid_h = (size_t)frame->rows * (size_t)f->h;
-    size_t row_bytes = (size_t)frame->cols * sizeof(struct mc_cell);
 
-    for (int row = 0; row < frame->rows; row++) {
-        int base = row * frame->cols;
-        bool cur_row = frame->cursor && row == frame->cursor_row;
-        bool old_cur_row = !fresh && cache->cursor && row == cache->cursor_row;
-        const struct mc_cell *src = frame->cells + base;
-        struct mc_cell *dst = cache->cells + base;
-        if (!fresh && !cur_row && !old_cur_row && memcmp(src, dst, row_bytes) == 0)
-            continue;
-
-        bool dirty[MC_MAX_COLS];
-        bool any = false;
-        int first_dirty = frame->cols, last_dirty = -1;
-        bool need_expand = false;
-        if (fresh) {
-            memcpy(dst, src, row_bytes);
-            if (cur_row && frame->cursor_col >= 0 && frame->cursor_col < frame->cols)
-                dst[frame->cursor_col].reverse = !dst[frame->cursor_col].reverse;
-            memset(dirty, 1, (size_t)frame->cols);
-            any = true;
-            first_dirty = 0;
-            last_dirty = frame->cols - 1;
-        } else {
-            if (!f->has_psf && f->loaded > 0 && f->faces[0].hb_state == 0)
-                ensure_harfbuzz(f, 0);
-            need_expand = !f->has_psf && f->any_gsub_latin;
-            bool check_nonlatin = !f->has_psf && f->any_gsub && !f->any_gsub_latin;
-            int cur_col = cur_row ? frame->cursor_col : -1;
-            any = diff_row_fast(src, dst, frame->cols, cur_col, check_nonlatin, dirty, &first_dirty,
-                                &last_dirty, &need_expand);
-        }
-        if (!any)
-            continue;
-        /* Expand dirty spans across contiguous non-blank tokens when GSUB
-         * ligatures may be active so partial edits/cursor motion cleanly
-         * break and reform multi-cell ligatures without artifacts. */
-        if (need_expand) {
-            for (int col = first_dirty; col < frame->cols - 1; col++)
-                if (dirty[col] && cell_nonblank(&dst[col + 1])) {
-                    dirty[col + 1] = true;
-                    if (col + 1 > last_dirty)
-                        last_dirty = col + 1;
-                }
-            for (int col = last_dirty; col > 0; col--)
-                if (dirty[col] && cell_nonblank(&dst[col - 1])) {
-                    dirty[col - 1] = true;
-                    if (col - 1 < first_dirty)
-                        first_dirty = col - 1;
-                }
-        }
-        /* Keep wide-character cell pairs intact across partial updates. */
-        if (!fresh) {
-            for (int col = first_dirty; col <= last_dirty; col++) {
-                if (!dirty[col])
-                    continue;
-                if (!dst[col].width && col > 0) {
-                    dirty[col - 1] = true;
-                    if (col - 1 < first_dirty)
-                        first_dirty = col - 1;
-                }
-                if (dst[col].width == 2 && col + 1 < frame->cols) {
-                    dirty[col + 1] = true;
-                    if (col + 1 > last_dirty)
-                        last_dirty = col + 1;
-                }
-            }
-        }
-
-        size_t row_y = (size_t)row * (size_t)f->h;
-        int col = first_dirty;
-        while (col <= last_dirty) {
-            if (!dirty[col]) {
-                col++;
-                continue;
-            }
-            int c0 = col;
-            while (col <= last_dirty && dirty[col])
-                col++;
-            int c1 = col;
-
-            /* Split trailing default-bg blank cells out of the band so they
-             * stream straight from the L1-resident bg_line without bouncing
-             * through f->band. */
-            int active_end = c1;
-            while (active_end > c0 && cell_default_blank(&dst[active_end - 1]))
-                active_end--;
-
-            size_t x0 = (size_t)c0 * (size_t)f->w;
-            size_t active_px = (size_t)(active_end - c0) * (size_t)f->w;
-            size_t span_end_px = (c0 == 0 && c1 == frame->cols) ? fb_stride
-                                 : (c1 == frame->cols && grid_w < fb_stride && fresh)
-                                     ? fb_stride
-                                     : (size_t)c1 * (size_t)f->w;
-            size_t tail_px = span_end_px > x0 + active_px ? span_end_px - (x0 + active_px) : 0;
-
-            if (active_px) {
-                if (!ensure_band(f, active_px * (size_t)f->h))
-                    return false;
-                int stride = (int)active_px;
-                for (int c = c0; c < active_end;) {
-                    /* Coalesce runs of identical blank cells into a single fill_box. */
-                    if (dst[c].width == 1 && !cell_nonblank(&dst[c])) {
-                        int b1 = c + 1;
-                        while (b1 < active_end && dst[b1].width == 1 && !cell_nonblank(&dst[b1]) &&
-                               same_run_style(&dst[c], &dst[b1]))
-                            b1++;
-                        uint32_t fg = rgb(dst[c].reverse ? dst[c].bg : dst[c].fg);
-                        uint32_t bg = rgb(dst[c].reverse ? dst[c].fg : dst[c].bg);
-                        fill_box(f->band + (size_t)(c - c0) * (size_t)f->w, stride,
-                                 (b1 - c) * f->w, f->h, bg, fg, dst[c].underline != 0);
-                        c = b1;
-                        continue;
-                    }
-                    if (!f->has_psf && c + 1 < active_end && dst[c].width == 1 &&
-                        cell_nonblank(&dst[c]) && same_run_style(&dst[c], &dst[c + 1])) {
-                        unsigned s = (unsigned)dst[c].bold | ((unsigned)dst[c].italic << 1);
-                        int fid = ensure_style_face(f, s);
-                        ensure_harfbuzz(f, fid);
-                        struct face_info *fi = &f->faces[fid];
-                        if (fi->hb_state == 2 && cell_in_face(fi, &dst[c])) {
-                            int r1 = c + 1;
-                            while (r1 < active_end && same_run_style(&dst[c], &dst[r1]) &&
-                                   cell_in_face(fi, &dst[r1]))
-                                r1++;
-                            if (r1 - c >= 2) {
-                                if (run_needs_shaping(fi, dst + c, r1 - c)) {
-                                    paint_shaped_run(f, dst + c, r1 - c, s, fid,
-                                                     f->band + (size_t)(c - c0) * (size_t)f->w,
-                                                     stride);
-                                } else {
-                                    for (int k = c; k < r1; k++)
-                                        paint(f, &dst[k], f->band + (size_t)(k - c0) * (size_t)f->w,
-                                              stride, f->w);
-                                }
-                                c = r1;
-                                continue;
-                            }
-                        }
-                    }
-                    if (!dst[c].width && c > c0 && dst[c - 1].width == 2) {
-                        c++;
-                        continue;
-                    }
-                    int span = dst[c].width == 2 && c + 1 < frame->cols ? 2 : 1;
-                    if (c + span > active_end)
-                        span = active_end - c;
-                    struct mc_cell cell = dst[c];
-                    if (!cell.width)
-                        memset(cell.chars, 0, sizeof cell.chars);
-                    paint(f, &cell, f->band + (size_t)(c - c0) * (size_t)f->w, stride,
-                          span * f->w);
-                    c++;
-                }
-            }
-
-            /* Stream write-only to DRM framebuffer (zero uncached VRAM reads). */
-            size_t active_bytes = active_px * sizeof(uint32_t);
-            size_t tail_bytes = tail_px * sizeof(uint32_t);
-            const uint32_t *bg_src = f->bg_line + x0 + active_px;
-            for (int y = 0; y < f->h; y++) {
-                uint32_t *dst_row = pixels + (row_y + (size_t)y) * fb_stride + x0;
-                if (active_bytes)
-                    memcpy(dst_row, f->band + (size_t)y * active_px, active_bytes);
-                if (tail_bytes)
-                    memcpy(dst_row + active_px, bg_src, tail_bytes);
-            }
-        }
-    }
+    if (!render_rows_hot(f, frame, cache, pixels, width, fb_stride, grid_w, fresh))
+        return false;
     if (fresh && grid_h < height) {
         for (size_t y = grid_h; y < height; y++)
             memcpy(pixels + y * fb_stride, f->bg_line, pitch);

@@ -220,12 +220,23 @@ out:
     return ok;
 }
 
-static inline struct mc_cell blank(void)
+#if defined(__GNUC__) && !defined(__clang__)
+#define MC_VIEW_HOT __attribute__((hot, noinline, optimize("O3")))
+#define MC_VIEW_INLINE static inline __attribute__((always_inline))
+#elif defined(__GNUC__)
+#define MC_VIEW_HOT __attribute__((hot, noinline))
+#define MC_VIEW_INLINE static inline __attribute__((always_inline))
+#else
+#define MC_VIEW_HOT
+#define MC_VIEW_INLINE static inline
+#endif
+
+MC_VIEW_INLINE struct mc_cell blank(void)
 {
     return (struct mc_cell){.fg = {221, 221, 221}, .bg = {17, 17, 17}, .width = 1};
 }
 
-static inline void apply_style(struct mc_cell *c, const struct style *s, uint8_t width)
+MC_VIEW_INLINE void apply_style(struct mc_cell *c, const struct style *s, uint8_t width)
 {
     memcpy(c->fg, s->fg, 3);
     memcpy(c->bg, s->bg, 3);
@@ -238,8 +249,8 @@ static inline void apply_style(struct mc_cell *c, const struct style *s, uint8_t
     c->pad = 0;
 }
 
-static bool load_row_live(struct mc_term *t, int row, struct mc_cell *cells, bool *cont,
-                          int prev_len, int *out_len)
+static MC_VIEW_HOT bool load_row_live(struct mc_term *t, int row, struct mc_cell *cells, bool *cont,
+                                      int prev_len, int *out_len)
 {
     if (row < 0 || row >= t->rows)
         return false;

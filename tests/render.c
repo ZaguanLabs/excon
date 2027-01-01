@@ -254,6 +254,29 @@ int main(void)
     CHECK(mc_pixels(font, &frame, &fresh, b, w, h, pitch, bytes));
     CHECK(!memcmp(a, b, bytes) && !a[bytes / 4] && !b[bytes / 4]);
 
+    /* Pixel-exact block elements, non-ASCII glyph cache, and incremental parity next to ligatures. */
+    FEED(t, CSI "2J" CSI "H" CSI "38;2;200;80;40;48;2;20;40;60m"
+                "▀▄█▌▐▁▃▅▇▉▋▎▔▕▖▗▘▙▚▛▜▝▞▟\r\n"
+                "a->█->b ⣿⣿░░▒▒▓▓──││" CSI "0m");
+    CHECK(mc_term_frame(t, &frame));
+    CHECK(mc_pixels(font, &frame, &cache, a, w, h, pitch, bytes));
+    mc_frame_free(&fresh);
+    CHECK(mc_pixels(font, &frame, &fresh, b, w, h, pitch, bytes));
+    CHECK(!memcmp(a, b, bytes));
+    int fw = mc_font_width(font), fh = mc_font_height(font);
+    uint32_t blk_fg = 0xc85028u, blk_bg = 0x14283cu;
+    /* Col 0 '▀': top pixel fg, bottom pixel bg; col 1 '▄': top bg, bottom fg; col 2 '█': all fg. */
+    CHECK(a[0] == blk_fg && a[(size_t)(fh - 1) * (pitch / 4)] == blk_bg);
+    CHECK(a[fw] == blk_bg && a[(size_t)(fh - 1) * (pitch / 4) + fw] == blk_fg);
+    CHECK(a[2 * fw] == blk_fg && a[(size_t)(fh - 1) * (pitch / 4) + 2 * fw] == blk_fg);
+    /* Incremental edit inside block run and beside ligature must match fresh redraw identically. */
+    FEED(t, CSI "1;1H" CSI "38;2;10;200;30;48;2;5;10;15m▀" CSI "2;4H▀" CSI "2;2H>");
+    CHECK(mc_term_frame(t, &frame));
+    CHECK(mc_pixels(font, &frame, &cache, a, w, h, pitch, bytes));
+    mc_frame_free(&fresh);
+    CHECK(mc_pixels(font, &frame, &fresh, b, w, h, pitch, bytes));
+    CHECK(!memcmp(a, b, bytes) && !a[bytes / 4] && !b[bytes / 4]);
+
     text_test(&frame);
     free(a);
     free(b);

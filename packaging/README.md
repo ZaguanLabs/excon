@@ -35,8 +35,8 @@ rm -rf build-rpm && mkdir -p build-rpm/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 tar --exclude='./build*' --exclude='./.bitlantern' \
     --exclude='./subprojects/libvterm-*' --exclude='./subprojects/packagecache' \
     --exclude='./subprojects/.wraplock' --exclude='__pycache__' \
-    --transform 's,^\.,excon-1.0.4,' \
-    -czf build-rpm/SOURCES/excon-1.0.4.tar.gz .
+    --transform 's,^\.,excon-1.1.0,' \
+    -czf build-rpm/SOURCES/excon-1.1.0.tar.gz .
 cp subprojects/packagecache/libvterm-0.3.3.tar.gz build-rpm/SOURCES/
 cp packaging/excon.spec build-rpm/SPECS/
 rpmbuild --define "_topdir $PWD/build-rpm" -ba build-rpm/SPECS/excon.spec

@@ -89,6 +89,8 @@ copy_key=c
 paste_key=v
 screensaver=exconsaver --palette prism   # optional idle screensaver overlay command
 screensaver_timeout=5m                   # off/0, or 5s..24h (e.g. 45s, 5m, 1m30s)
+screensaver_lock=true                    # lock on idle timeout (PAM unlock via exconsaver)
+lock_key=ctrl+alt+l                      # global lock shortcut (e.g. ctrl+alt+l, super+l, off)
 ```
 
 Use `excon --defaults` to bypass user configuration, or `excon --profile` to print launch-stage and average/max frame and page-flip timings to `stderr` on exit.
@@ -117,6 +119,7 @@ infocmp excon
 | Mouse drag / wheel | Select text (hold `Shift` to bypass app mouse mode) / scroll history |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy to session-local clipboard / paste (multiline pastes ask confirmation) |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom DRM font size up / down / reset |
+| `Ctrl+Alt+L` *(configurable via `lock_key`)* | Lock screen immediately with password unlock (`exconsaver --lock`); blocks VT switching until unlocked |
 
 ## Companion extensions
 

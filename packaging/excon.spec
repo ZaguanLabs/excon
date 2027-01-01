@@ -1,7 +1,7 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.0.4
+Version:        1.1.0
 Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
@@ -86,6 +86,12 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Fri Jan 01 2027 Excon Builders <builder@localhost> 1.1.0-1
+- Add configurable global lock shortcut (lock_key, default ctrl+alt+l) and idle lock toggle (screensaver_lock, default true)
+- Block Ctrl+Alt+F1..F12 VT switching while locked and route keyboard/pointer input exclusively to the lock overlay
+- Add pre-PR_SET_NO_NEW_PRIVS frozen saver-launcher helper so PAM/unix_chkpwd works cleanly while Excon's parser/renderer stays locked down
+- Fail closed across locker crashes/signals, USB input hotplug, and seat pause/suspend-resume
+
 * Fri Jan 01 2027 Excon Builders <builder@localhost> 1.0.4-1
 - Major DRM rendering, VT parsing, and PTY event-loop CPU optimizations:
   - Direct register-to-VRAM y-outer streamer (paint_half_runs_to_fb) for blank, upper-half (U+2580), and full-block (U+2588) rows with branch-free SIMD vector stores

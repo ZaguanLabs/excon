@@ -141,6 +141,20 @@ def test_excon_cli(binary, terminfo_dir):
         if r.returncode != 1 or "screensaver_timeout requires screensaver" not in r.stderr:
             raise RuntimeError(r)
 
+        (xdg / "excon/config").write_text(
+            f"backend=text\nscreensaver={tool}\nlock_key=Super-l\nscreensaver_lock=false\n"
+        )
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or f"Lock OK ({tool}, key=super+l, idle=unlock)" not in r.stdout:
+            raise RuntimeError(r)
+
+        (xdg / "excon/config").write_text("backend=text\nlock_key=ctrl+shift+c\n")
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "lock_key conflicts with copy_key" not in r.stderr:
+            raise RuntimeError(r)
+
 
 def make_exec(path, body):
     path.write_text("#!/bin/sh\n" + body + "\n")

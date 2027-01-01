@@ -1,4 +1,4 @@
-project('excon', 'c', version: '1.0.4', meson_version: '>=1.3.0',
+project('excon', 'c', version: '1.1.0', meson_version: '>=1.3.0',
         default_options: ['c_std=c17', 'warning_level=3', 'werror=true', 'b_pie=true'])
 
 cc = meson.get_compiler('c')

@@ -14,6 +14,10 @@ struct mc_input *mc_input_new(struct mc_term *term, const char *layout, mc_switc
 struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, const char *variant,
                                       mc_switch_vt request, void *ctx);
 void mc_input_free(struct mc_input *input);
+void mc_input_set_term(struct mc_input *input, struct mc_term *term);
+void mc_input_set_locked(struct mc_input *input, bool locked);
+bool mc_input_match_key(const struct mc_input *input, unsigned code, unsigned live_mods,
+                        unsigned want_mods, uint32_t want_sym);
 bool mc_input_event(struct mc_input *input, unsigned device, unsigned code, enum mc_action action);
 bool mc_input_absorb(struct mc_input *input, unsigned device, unsigned code, enum mc_action action);
 bool mc_input_vt_switch(struct mc_input *input, unsigned device, unsigned code);

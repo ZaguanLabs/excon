@@ -1,4 +1,4 @@
-.TH EXCON 5 "January 2027" "Excon 1.0.4" "File Formats"
+.TH EXCON 5 "January 2027" "Excon 1.1.0" "File Formats"
 .SH NAME
 excon \- configuration file for excon
 .SH SYNOPSIS
@@ -164,6 +164,48 @@ to be configured when non-zero.
 Default:
 .B 0
 (disabled).
+.TP
+.B screensaver_lock=\fRtrue|false\fP
+Whether idle activation via
+.B screensaver_timeout
+locks the session (requiring PAM password unlock via
+.BR exconsaver (1)
+and blocking
+.B Ctrl+Alt+F1..F12
+VT switching until unlocked).
+Manual locking via
+.B lock_key
+always locks regardless of this setting.
+Default:
+.BR true .
+.TP
+.B lock_key=\fIcombo\fP|off
+Global keyboard combination that immediately locks the console session from any
+running application.
+Modifiers
+.RB ( ctrl ", " alt ", " shift ", " super )
+and the key
+.RB ( a..z ", " 0..9 ", " space ", " return ", " backspace ", " delete ", "
+.BR pause ", " scroll_lock ", " f1..f12 )
+may be separated by
+.B +
+or
+.B \-
+(case-insensitive, for example
+.B ctrl+alt+l
+or
+.BR super+l ).
+Must include at least one modifier and must not collide with
+.BR Ctrl+Alt+F1..F12 ,
+.BR copy_key ,
+.BR paste_key ,
+or
+.BR Ctrl+0 .
+Set to
+.B off
+to disable the lock shortcut.
+Default:
+.BR ctrl+alt+l .
 .SH EXAMPLE
 .EX
 backend=auto
@@ -178,6 +220,8 @@ copy_key=c
 paste_key=v
 screensaver=exconsaver --palette prism
 screensaver_timeout=5m
+screensaver_lock=true
+lock_key=ctrl+alt+l
 .EE
 .SH SEE ALSO
 .BR excon (1)

@@ -26,7 +26,7 @@ struct mc_input {
     struct xkb_compose_state *compose;
     xkb_mod_mask_t mod_bits[6];
     unsigned cached_mods;
-    bool composing, compose_tried;
+    bool composing, compose_tried, locked;
     uint8_t down[MC_INPUT_SLOTS][(KEY_CNT + 3) / 4];
     uint8_t count[KEY_CNT];
     mc_switch_vt request;
@@ -447,7 +447,7 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
     if (action == MC_PRESS && vt && kmods == (MC_CTRL | MC_ALT)) {
         key_set(in, device, code, LOCAL);
         reset_compose(in);
-        if (in->request)
+        if (!in->locked && in->request)
             in->request(in->user, vt);
         return true;
     }
@@ -568,9 +568,42 @@ bool mc_input_vt_switch(struct mc_input *in, unsigned device, unsigned code)
         (xkb_state_update_key(in->state, code + 8, XKB_KEY_DOWN) & XKB_STATE_MODS_EFFECTIVE))
         refresh_mods(in);
     reset_compose(in);
-    if (in->request)
+    if (!in->locked && in->request)
         in->request(in->user, vt);
     return true;
+}
+
+void mc_input_set_term(struct mc_input *in, struct mc_term *term)
+{
+    if (!in || !term)
+        return;
+    in->term = term;
+    reset_compose(in);
+}
+
+void mc_input_set_locked(struct mc_input *in, bool locked)
+{
+    if (in)
+        in->locked = locked;
+}
+
+bool mc_input_match_key(const struct mc_input *in, unsigned code, unsigned live_mods,
+                        unsigned want_mods, uint32_t want_sym)
+{
+    if (!in || code >= KEY_CNT || !want_mods || !want_sym)
+        return false;
+    if ((live_mods & MC_KEY_MODS) != (want_mods & MC_KEY_MODS))
+        return false;
+    xkb_keycode_t key = code + 8;
+    xkb_layout_index_t group = xkb_state_key_get_layout(in->state, key);
+    if (group != XKB_LAYOUT_INVALID) {
+        const xkb_keysym_t *syms = NULL;
+        if (xkb_keymap_key_get_syms_by_level(in->map, key, group, 0, &syms) == 1 &&
+            xkb_keysym_to_lower(syms[0]) == want_sym)
+            return true;
+    }
+    xkb_keysym_t sym = xkb_keysym_to_lower(xkb_state_key_get_one_sym(in->state, key));
+    return sym == want_sym;
 }
 
 void mc_input_sync_locks(struct mc_input *in, bool caps, bool num)

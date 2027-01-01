@@ -227,6 +227,44 @@ static void norwegian(void)
     tap(in, KEY_A);
     expect_bytes(&out, "a");
 
+    /* Lock shortcut matching, VT-switch suppression while locked, and locked target routing. */
+    CHECK(mc_input_match_key(in, KEY_L, MC_CTRL | MC_ALT, MC_CTRL | MC_ALT, 'l'));
+    CHECK(mc_input_match_key(in, KEY_L, MC_CTRL | MC_ALT | MC_CAPS_LOCK, MC_CTRL | MC_ALT, 'l'));
+    CHECK(!mc_input_match_key(in, KEY_L, MC_CTRL, MC_CTRL | MC_ALT, 'l'));
+    CHECK(!mc_input_match_key(in, KEY_K, MC_CTRL | MC_ALT, MC_CTRL | MC_ALT, 'l'));
+
+    struct capture lock_out = {0};
+    struct mc_term *saver_t = mc_term_new(8, 24, collect, &lock_out);
+    CHECK(saver_t);
+    mc_input_set_locked(in, true);
+    mc_input_set_term(in, saver_t);
+    /* Ctrl+Alt+F1 and direct VT switch must be suppressed while locked. */
+    unsigned prev_reqs = seat.requests;
+    CHECK(mc_input_event(in, 0, KEY_LEFTCTRL, MC_PRESS));
+    CHECK(mc_input_event(in, 0, KEY_LEFTALT, MC_PRESS));
+    CHECK(mc_input_event(in, 0, KEY_F1, MC_PRESS));
+    CHECK(mc_input_event(in, 0, KEY_F1, MC_RELEASE));
+    CHECK(mc_input_event(in, 0, KEY_LEFTALT, MC_RELEASE));
+    CHECK(mc_input_event(in, 0, KEY_LEFTCTRL, MC_RELEASE));
+    CHECK(mc_input_vt_switch(in, 0, KEY_F2));
+    CHECK(mc_input_event(in, 0, KEY_F2, MC_RELEASE));
+    CHECK(seat.requests == prev_reqs);
+    /* Typed characters go exclusively to saver_t, never to primary t. */
+    tap(in, KEY_P);
+    tap(in, KEY_W);
+    expect_bytes(&out, "");
+    expect_bytes(&lock_out, "pw");
+    /* Unlock restores primary terminal and VT switching. */
+    mc_input_set_locked(in, false);
+    mc_input_set_term(in, t);
+    CHECK(mc_input_vt_switch(in, 0, KEY_F3));
+    CHECK(mc_input_event(in, 0, KEY_F3, MC_RELEASE));
+    CHECK(seat.requests == prev_reqs + 1 && seat.vt == 3);
+    tap(in, KEY_Z);
+    expect_bytes(&out, "z");
+    expect_bytes(&lock_out, "");
+    mc_term_free(saver_t);
+
     mc_input_free(in);
     mc_term_free(t);
 }

@@ -1,12 +1,15 @@
 #ifndef MC_CONFIG_H
 #define MC_CONFIG_H
 #include <stdbool.h>
+#include <stdint.h>
 struct mc_config {
     enum { MC_AUTO, MC_TEXT, MC_DRM } backend;
-    char font[128], layout[32], variant[32], screensaver[256];
+    char font[128], layout[32], variant[32], screensaver[256], lock_key[32];
     int pixels, lines, mib, delay, rate, screensaver_timeout;
+    unsigned lock_mods;
+    uint32_t lock_sym;
     char copy, paste;
-    bool from_file, max_refresh;
+    bool from_file, max_refresh, screensaver_lock;
 };
 bool mc_config_read(struct mc_config *cfg, bool defaults);
 bool mc_config_parse(struct mc_config *cfg, const char *path);

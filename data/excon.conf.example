@@ -46,3 +46,12 @@
 # or compound durations (1m30s), bounded to 5s..24h.
 #screensaver=exconsaver --palette prism
 #screensaver_timeout=5m
+
+# Lock the console on idle screensaver activation (true/false, default: true).
+# Requires user password (Linux PAM) via exconsaver and blocks VT switching until unlocked.
+#screensaver_lock=true
+
+# Global keyboard combination to lock the screen immediately from any app.
+# Supports ctrl, alt, shift, super + key (a..z, 0..9, space, return, pause, f1..f12),
+# separated by + or - (case-insensitive), or "off" to disable. Default: ctrl+alt+l.
+#lock_key=ctrl+alt+l

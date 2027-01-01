@@ -36,7 +36,10 @@ int main(void)
         "lock_key=ctrl+alt+f1\n",
         "lock_key=ctrl+shift+c\n",
         "lock_key=ctrl+0\n",
-        "lock_key=ctrl+bogus\n"};
+        "lock_key=ctrl+bogus\n",
+        "screensaver_lock_delay=86401s\n",
+        "screensaver_lock_delay=1m30\n",
+        "screensaver_lock_delay=bad\n"};
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         CHECK(mc_config_read(&config, true));
         CHECK(!config.from_file);
@@ -71,9 +74,10 @@ int main(void)
         CHECK(mc_config_parse(&config, name));
         CHECK(config.screensaver_timeout == durations[i].expected);
     }
-    /* Verify lock_key and screensaver_lock defaults and configurable combos. */
+    /* Verify lock_key, screensaver_lock, and screensaver_lock_delay defaults & parsing. */
     CHECK(mc_config_read(&config, true));
-    CHECK(config.screensaver_lock && config.lock_mods == (4u | 2u) && config.lock_sym == 'l' &&
+    CHECK(config.screensaver_lock && config.screensaver_lock_delay == 0 &&
+          config.lock_mods == (4u | 2u) && config.lock_sym == 'l' &&
           !strcmp(config.lock_key, "ctrl+alt+l"));
     const struct {
         const char *line;
@@ -81,13 +85,17 @@ int main(void)
         uint32_t sym;
         const char *norm;
         bool slock;
+        int ldelay;
     } locks[] = {
-        {"lock_key=Ctrl-Alt-l\nscreensaver_lock=false\n", 4u | 2u, 'l', "ctrl+alt+l", false},
-        {"lock_key=super+l\nscreensaver_lock=yes\n", 8u, 'l', "super+l", true},
-        {"lock_key=ctrl+shift+k\n", 4u | 1u, 'k', "ctrl+shift+k", true},
-        {"lock_key=alt+pause\n", 2u, 0xff13u, "alt+pause", true},
-        {"lock_key=super+f12\n", 8u, 0xffc9u, "super+f12", true},
-        {"lock_key=off\n", 0u, 0u, "off", true},
+        {"lock_key=Ctrl-Alt-l\nscreensaver_lock=false\nscreensaver_lock_delay=30s\n", 4u | 2u, 'l',
+         "ctrl+alt+l", false, 30},
+        {"lock_key=super+l\nscreensaver_lock=yes\nscreensaver_lock_delay=1m30s\n", 8u, 'l',
+         "super+l", true, 90},
+        {"lock_key=ctrl+shift+k\nscreensaver_lock_delay=1s\n", 4u | 1u, 'k', "ctrl+shift+k", true,
+         1},
+        {"lock_key=alt+pause\nscreensaver_lock_delay=off\n", 2u, 0xff13u, "alt+pause", true, 0},
+        {"lock_key=super+f12\nscreensaver_lock_delay=15\n", 8u, 0xffc9u, "super+f12", true, 15},
+        {"lock_key=off\n", 0u, 0u, "off", true, 0},
     };
     for (size_t i = 0; i < sizeof locks / sizeof *locks; i++) {
         CHECK(mc_config_read(&config, true));
@@ -96,7 +104,8 @@ int main(void)
         CHECK(write(fd, locks[i].line, n) == (ssize_t)n);
         CHECK(mc_config_parse(&config, name));
         CHECK(config.lock_mods == locks[i].mods && config.lock_sym == locks[i].sym &&
-              !strcmp(config.lock_key, locks[i].norm) && config.screensaver_lock == locks[i].slock);
+              !strcmp(config.lock_key, locks[i].norm) && config.screensaver_lock == locks[i].slock &&
+              config.screensaver_lock_delay == locks[i].ldelay);
     }
     /* World-writable configuration files and symlinks must be refused. */
     CHECK(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0);

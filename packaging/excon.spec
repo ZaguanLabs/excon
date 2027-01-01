@@ -1,7 +1,7 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.1.0
+Version:        1.2.0
 Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
@@ -86,6 +86,11 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Fri Jan 01 2027 Excon Builders <builder@localhost> 1.2.0-1
+- Add screensaver_lock_delay config option (0/off or 1s..24h) for an interruptible grace period between idle screensaver launch and engaging password lock
+- Escalate seamlessly from unlocked grace screensaver into locked mode without exposing the underlying terminal or flashing a blank frame
+- Keep manual lock_key invocation locking immediately regardless of screensaver_lock_delay and report lock grace delay in excon --check
+
 * Fri Jan 01 2027 Excon Builders <builder@localhost> 1.1.0-1
 - Add configurable global lock shortcut (lock_key, default ctrl+alt+l) and idle lock toggle (screensaver_lock, default true)
 - Block Ctrl+Alt+F1..F12 VT switching while locked and route keyboard/pointer input exclusively to the lock overlay

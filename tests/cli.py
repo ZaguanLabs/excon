@@ -149,6 +149,14 @@ def test_excon_cli(binary, terminfo_dir):
         if r.returncode != 1 or f"Lock OK ({tool}, key=super+l, idle=unlock)" not in r.stdout:
             raise RuntimeError(r)
 
+        (xdg / "excon/config").write_text(
+            f"backend=text\nscreensaver={tool}\nscreensaver_timeout=5m\nscreensaver_lock_delay=30s\n"
+        )
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or f"Lock OK ({tool}, key=ctrl+alt+l, idle=lock+30s)" not in r.stdout:
+            raise RuntimeError(r)
+
         (xdg / "excon/config").write_text("backend=text\nlock_key=ctrl+shift+c\n")
         r = run_cli(binary, ["--check"],
                     env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})

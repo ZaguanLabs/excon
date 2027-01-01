@@ -90,6 +90,7 @@ paste_key=v
 screensaver=exconsaver --palette prism   # optional idle screensaver overlay command
 screensaver_timeout=5m                   # off/0, or 5s..24h (e.g. 45s, 5m, 1m30s)
 screensaver_lock=true                    # lock on idle timeout (PAM unlock via exconsaver)
+screensaver_lock_delay=30s               # grace period after launch before locking (0/off = immediate)
 lock_key=ctrl+alt+l                      # global lock shortcut (e.g. ctrl+alt+l, super+l, off)
 ```
 

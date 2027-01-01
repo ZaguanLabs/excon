@@ -1,4 +1,4 @@
-.TH EXCON 5 "January 2027" "Excon 1.1.0" "File Formats"
+.TH EXCON 5 "January 2027" "Excon 1.2.0" "File Formats"
 .SH NAME
 excon \- configuration file for excon
 .SH SYNOPSIS
@@ -179,6 +179,30 @@ always locks regardless of this setting.
 Default:
 .BR true .
 .TP
+.B screensaver_lock_delay=\fIduration\fP
+Grace period between idle
+.B screensaver
+launch and engaging password lock when
+.B screensaver_lock
+is enabled.
+During this window any keypress or deliberate mouse movement dismisses the
+screensaver immediately without prompting for a password.
+Accepts
+.B 0
+or
+.B off
+(lock immediately on launch), plain seconds
+.RB ( 30 ),
+or suffixed/compound durations
+.RB ( 10s ", " 1m ", " 1m30s ", " 1h ),
+from 1 second to 24 hours.
+Manual locking via
+.B lock_key
+always locks immediately.
+Default:
+.B 0
+(lock immediately).
+.TP
 .B lock_key=\fIcombo\fP|off
 Global keyboard combination that immediately locks the console session from any
 running application.
@@ -221,6 +245,7 @@ paste_key=v
 screensaver=exconsaver --palette prism
 screensaver_timeout=5m
 screensaver_lock=true
+screensaver_lock_delay=30s
 lock_key=ctrl+alt+l
 .EE
 .SH SEE ALSO

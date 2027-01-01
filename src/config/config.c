@@ -21,9 +21,9 @@ static bool number(const char *s, int min, int max, int *out)
     return true;
 }
 
-/* Parse a screensaver timeout: "0" / "off", plain seconds ("300"), or
- * suffixed/compound durations ("30s", "5m", "1h", "1m30s"). Bounded to 5..86400s. */
-static bool duration(const char *s, int *out)
+/* Parse a duration: "0" / "off", plain seconds ("300"), or suffixed/compound
+ * durations ("30s", "5m", "1h", "1m30s"). Bounded to min_sec..86400s. */
+static bool duration(const char *s, int min_sec, int *out)
 {
     if (!strcmp(s, "0") || !strcmp(s, "off")) {
         *out = 0;
@@ -70,7 +70,7 @@ static bool duration(const char *s, int *out)
             return false;
         total += v * mult;
     }
-    if (total < 5 || total > 86400)
+    if (total < min_sec || total > 86400)
         return false;
     *out = (int)total;
     return true;
@@ -262,7 +262,9 @@ static bool value(struct mc_config *c, const char *key, const char *val)
         return true;
     }
     if (!strcmp(key, "screensaver_timeout"))
-        return duration(val, &c->screensaver_timeout);
+        return duration(val, 5, &c->screensaver_timeout);
+    if (!strcmp(key, "screensaver_lock_delay"))
+        return duration(val, 1, &c->screensaver_lock_delay);
     if (!strcmp(key, "screensaver_lock"))
         return parse_bool(val, &c->screensaver_lock);
     if (!strcmp(key, "lock_key"))

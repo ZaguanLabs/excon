@@ -51,6 +51,12 @@
 # Requires user password (Linux PAM) via exconsaver and blocks VT switching until unlocked.
 #screensaver_lock=true
 
+# Grace period after idle screensaver launch before engaging password lock.
+# During this window, any keypress or mouse movement restores the session without a password.
+# Accepts 0/off (lock immediately), seconds (30), or durations (15s, 1m, 1m30s), up to 24h.
+# Manual locking via lock_key always locks immediately. Default: 0.
+#screensaver_lock_delay=30s
+
 # Global keyboard combination to lock the screen immediately from any app.
 # Supports ctrl, alt, shift, super + key (a..z, 0..9, space, return, pause, f1..f12),
 # separated by + or - (case-insensitive), or "off" to disable. Default: ctrl+alt+l.

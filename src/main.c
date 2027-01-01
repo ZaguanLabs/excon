@@ -68,7 +68,8 @@ struct app {
     bool text, enabled, active, failed, done, dirty, writing, paused_read, profile, has_exit_code;
     bool saver_ready, lock_ready, saver_active, saver_locked, saver_via_helper;
     bool saver_writing, saver_paused_read, bus_pending;
-    int64_t next_frame, sync_end, flip_end, stall, switching, last_input, saver_stall, lock_retry_at;
+    int64_t next_frame, sync_end, flip_end, stall, switching, last_input, saver_stall,
+        lock_retry_at, lock_due;
     struct prof prof;
     char shell[PATH_MAX], saver_path[PATH_MAX], saver_buf[256];
     char **run_argv;
@@ -452,6 +453,7 @@ static void saver_stop(struct app *a, int64_t now)
     mc_frame_free(&a->saver_frame);
     a->saver_locked = false;
     a->lock_retry_at = 0;
+    a->lock_due = 0;
     a->devices.screensaver = false;
     a->devices.locked = false;
     a->devices.lock_req = false;
@@ -474,6 +476,7 @@ static void saver_stop(struct app *a, int64_t now)
  * a->saver_locked so resume immediately re-locks before exposing a->term. */
 static void saver_suspend(struct app *a)
 {
+    a->lock_due = 0;
     saver_close_pty(a, true);
     if (!a->saver_locked) {
         if (a->saver_term) {
@@ -487,13 +490,14 @@ static void saver_suspend(struct app *a)
     }
 }
 
-static void saver_start(struct app *a, int64_t now, bool locked)
+static void saver_start(struct app *a, int64_t now, bool locked, bool seamless)
 {
     if (locked ? !a->lock_ready : !a->saver_ready)
         return;
     if (a->saver_active || !a->active || a->switching || a->pty.fd < 0)
         return;
     if (locked) {
+        a->lock_due = 0;
         a->saver_locked = true;
         a->devices.locked = true;
         a->devices.screensaver = true;
@@ -548,7 +552,8 @@ static void saver_start(struct app *a, int64_t now, bool locked)
         a->saver_active = true;
         a->lock_retry_at = 0;
         a->sync_end = 0;
-        a->dirty = true;
+        if (!seamless)
+            a->dirty = true;
         return;
     }
 
@@ -566,6 +571,21 @@ static void saver_start(struct app *a, int64_t now, bool locked)
     a->devices.repeat = 0;
     a->sync_end = 0;
     a->dirty = true;
+}
+
+/* Escalate an unlocked grace-period screensaver into locked mode without
+ * exposing the primary terminal or flashing a blank frame. */
+static void saver_escalate_lock(struct app *a, int64_t now)
+{
+    a->lock_due = 0;
+    a->saver_locked = true;
+    a->devices.locked = true;
+    a->devices.screensaver = true;
+    a->devices.woke = false;
+    a->devices.repeat = 0;
+    mc_input_set_locked(a->devices.input, true);
+    saver_close_pty(a, false);
+    saver_start(a, now, true, true);
 }
 
 static void handle_helper(struct app *a, int64_t now)
@@ -1273,7 +1293,7 @@ static bool acquire(struct app *a)
         a->stage = "first frame";
         if (a->saver_locked) {
             a->active = true;
-            saver_start(a, clock_ms(), true);
+            saver_start(a, clock_ms(), true, false);
             if (!show(a, clock_ms()))
                 return false;
         } else if (!mc_term_focus(a->term, true) || !show(a, clock_ms())) {
@@ -1338,17 +1358,31 @@ static bool loop(struct app *a)
         due = earlier(a->saver_stall, due);
         if (a->saver_locked && !a->saver_active && a->lock_retry_at && a->active && !a->switching) {
             if (now >= a->lock_retry_at)
-                saver_start(a, now, true);
+                saver_start(a, now, true, false);
             else
                 due = earlier(a->lock_retry_at, due);
+        }
+        if (a->saver_active && !a->saver_locked && a->lock_due && a->active && !a->switching) {
+            if (now >= a->lock_due)
+                saver_escalate_lock(a, now);
+            else
+                due = earlier(a->lock_due, due);
         }
         if (a->saver_ready && !a->saver_active && !a->saver_locked && a->active && !a->switching &&
             a->pty.fd >= 0) {
             int64_t saver_due = a->last_input + (int64_t)a->config.screensaver_timeout * 1000;
-            if (now >= saver_due)
-                saver_start(a, now, a->config.screensaver_lock);
-            else
+            if (now >= saver_due) {
+                bool lock_now =
+                    a->config.screensaver_lock && a->config.screensaver_lock_delay == 0;
+                saver_start(a, now, lock_now, false);
+                if (a->saver_active && !lock_now && a->config.screensaver_lock &&
+                    a->config.screensaver_lock_delay > 0) {
+                    a->lock_due = now + (int64_t)a->config.screensaver_lock_delay * 1000;
+                    due = earlier(a->lock_due, due);
+                }
+            } else {
                 due = earlier(saver_due, due);
+            }
         }
         if (a->active && !a->switching) {
             if (!a->saver_locked && !zoom(a))
@@ -1441,8 +1475,9 @@ static bool loop(struct app *a)
                 a->last_input = key_now;
             if (d->lock_req && a->lock_ready && !a->saver_locked) {
                 if (a->saver_active)
-                    saver_stop(a, key_now);
-                saver_start(a, key_now, true);
+                    saver_escalate_lock(a, key_now);
+                else
+                    saver_start(a, key_now, true, false);
             } else if (a->saver_active && !a->saver_locked && d->woke) {
                 saver_stop(a, key_now);
             } else if (!a->saver_active && !a->saver_locked) {
@@ -1741,14 +1776,21 @@ static bool check(struct app *a, bool defaults, bool verbose)
             else
                 printf("Screensaver OK (%s, off)\n", a->saver_path);
         }
+        char idle_desc[32];
+        if (!a->config.screensaver_lock)
+            strcpy(idle_desc, "unlock");
+        else if (a->config.screensaver_lock_delay > 0)
+            snprintf(idle_desc, sizeof idle_desc, "lock+%ds", a->config.screensaver_lock_delay);
+        else
+            strcpy(idle_desc, "lock");
         if (a->config.lock_mods) {
             if (a->lock_ready)
                 printf("Lock OK (%s, key=%s, idle=%s)\n", a->saver_path, a->config.lock_key,
-                       a->config.screensaver_lock ? "lock" : "unlock");
+                       idle_desc);
             else
                 printf("Lock unavailable (key=%s)\n", a->config.lock_key);
         } else {
-            printf("Lock key off (idle=%s)\n", a->config.screensaver_lock ? "lock" : "unlock");
+            printf("Lock key off (idle=%s)\n", idle_desc);
         }
         printf("Active local VT %s\n", local ? "yes" : "no");
     }

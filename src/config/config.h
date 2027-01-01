@@ -5,7 +5,7 @@
 struct mc_config {
     enum { MC_AUTO, MC_TEXT, MC_DRM } backend;
     char font[128], layout[32], variant[32], screensaver[256], lock_key[32];
-    int pixels, lines, mib, delay, rate, screensaver_timeout;
+    int pixels, lines, mib, delay, rate, screensaver_timeout, screensaver_lock_delay;
     unsigned lock_mods;
     uint32_t lock_sym;
     char copy, paste;

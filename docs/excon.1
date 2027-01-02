@@ -1,4 +1,4 @@
-.TH EXCON 1 "January 2027" "Excon 1.2.0" "User Commands"
+.TH EXCON 1 "January 2027" "Excon 1.3.0" "User Commands"
 .SH NAME
 excon \- unprivileged full-screen Linux virtual terminal emulator
 .SH SYNOPSIS
@@ -6,6 +6,7 @@ excon \- unprivileged full-screen Linux virtual terminal emulator
 [\fB\-\-check\fR]
 [\fB\-\-defaults\fR]
 [\fB\-\-profile\fR]
+[\fB\-\-fallback\fR]
 [\fB\-\-run\fR \fIcommand\fR [\fIargs\fR...]]
 [\fB\-\-version\fR]
 [\fB\-\-help\fR]
@@ -56,6 +57,20 @@ and system layout detection, using built-in defaults only.
 Print a launch-stage and frame-timing summary (startup breakdown plus average
 and maximum durations for foreground checks, frame extraction, pixel blitting,
 page-flip submission, and vblank wait) to stderr on exit.
+.TP
+.B \-\-fallback
+Requires
+.BR \-\-run .
+When invoked outside a local Linux virtual terminal (for example over SSH,
+inside Kitty, or nested inside an existing
+.B excon
+session), replace
+.B excon
+directly with
+.I command
+via
+.BR execv (3)
+instead of failing, leaving no extra wrapper process running.
 .TP
 .BI \-\-run " command " \fR[\fIargs\fR...]
 Run
@@ -140,6 +155,34 @@ to cancel).
 The shortcut letters can be customized in
 .BR excon (5).
 The session-local clipboard is cleared on exit.
+.TP
+.B Ctrl+Shift+T
+Open a new shell tab (up to 16 tabs) inside the same login session, inheriting
+the active tab's current working directory when readable.
+Disabled in
+.B \-\-run
+mode.
+.TP
+.B Ctrl+Shift+Left / Ctrl+Shift+Right
+Switch to the previous or next tab (wrapping around).
+.TP
+.B Ctrl+Shift+1 .. Ctrl+Shift+9
+Jump directly to tab 1 through 9.
+.TP
+.B Ctrl+Shift+W
+Prompt to close the active tab
+.RB ( Enter
+confirms,
+.B Esc
+cancels).
+Exiting a tab's shell normally closes that tab immediately; closing the last
+tab exits
+.BR excon .
+.TP
+.B Tab bar click / wheel
+When the top tab bar is visible, click a tab to focus it, click
+.B +
+to open a new tab, or scroll the wheel over the bar to switch tabs.
 .TP
 .B Ctrl+= / Ctrl++ / Ctrl+\- / Ctrl+0
 Increase, decrease, or reset the DRM font size at runtime and notify the PTY

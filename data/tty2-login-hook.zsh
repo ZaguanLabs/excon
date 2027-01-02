@@ -4,7 +4,8 @@
 
 [[ -o interactive ]] || return 0
 (( EUID != 0 )) || return 0
-[[ -z ${SSH_CONNECTION-} && -z ${SSH_TTY-} ]] || return 0
+[[ -z ${SSH_CONNECTION-} && -z ${SSH_TTY-} && -z ${SSH_CLIENT-} ]] || return 0
+[[ ${TERM-} != *kitty* && -z ${KITTY_WINDOW_ID-} ]] || return 0
 [[ -z ${EXCON-} && -z ${TMUX-} && -z ${STY-} ]] || return 0
 [[ -z ${EXCON_AUTOSTARTED-} ]] || return 0
 [[ $(tty 2>/dev/null) == /dev/tty2 ]] || return 0

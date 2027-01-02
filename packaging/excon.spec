@@ -1,7 +1,7 @@
 %global vterm_version 0.3.3
 
 Name:           excon
-Version:        1.2.0
+Version:        1.3.0
 Release:        %mkrel 1
 Summary:        Unprivileged full-screen Linux virtual terminal emulator
 Group:          Terminals
@@ -86,6 +86,13 @@ export LDFLAGS="%{build_ldflags} -flto=auto"
 %{_datadir}/terminfo/e/excon
 
 %changelog
+* Sat Jan 02 2027 Excon Builders <builder@localhost> 1.3.0-1
+- Add multi-tab sessions (up to 16 tabs) inside a single master excon process sharing one VT, DRM/EFI display, global idle timer, screensaver, and password lock
+- Spawn additional tab shells via the pre-PR_SET_NO_NEW_PRIVS frozen helper (excon-helper) over SCM_RIGHTS so sudo/su/PAM work in every tab while excon stays locked down
+- Add tab shortcuts (Ctrl+Shift+T new tab inheriting active cwd, Ctrl+Shift+Left/Right prev/next tab, Ctrl+Shift+1..9 direct jump, Ctrl+Shift+W close with confirmation) and top tab-bar mouse click/wheel support
+- Add auto-hiding top tab bar (tab_bar=auto|always|never) for both DRM and EFI text backends with sanitized OSC 0/2 tab titles, background activity markers, and shared session-local clipboard
+- Add --fallback for --run <command> to exec directly over SSH, inside Kitty, or nested sessions with no extra wrapper process, and tighten tty2 login hooks for SSH_CLIENT and Kitty
+
 * Fri Jan 01 2027 Excon Builders <builder@localhost> 1.2.0-1
 - Add screensaver_lock_delay config option (0/off or 1s..24h) for an interruptible grace period between idle screensaver launch and engaging password lock
 - Escalate seamlessly from unlocked grace screensaver into locked mode without exposing the underlying terminal or flashing a blank frame

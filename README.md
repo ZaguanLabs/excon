@@ -40,6 +40,9 @@ Because `agetty` and `login` stay untouched and `excon` never runs as root, a ba
   - `Shift+Left`/`Shift+Right`, `Alt+Arrows`, and `Shift+Enter` delivered directly to applications instead of being swallowed by the kernel console.
   - Synchronized updates (mode `2026`), bracketed paste (mode `2004`), SGR mouse reporting (`1000`/`1006`), focus events (`1004`), and read-only OSC 10/11 palette queries.
   - Seamless held-modifier VT switching (`Ctrl+Alt+F1..F12` without releasing `Ctrl+Alt` between switches) via live `EVIOCGKEY` probing with zero stuck-modifier risk.
+- **Multi-tab sessions in a single master `excon`:**
+  - Open up to 16 tabs inside your existing login session (`Ctrl+Shift+T`) with working-directory inheritance, shared session-local clipboard, sanitized OSC 0/2 tab titles, background activity indicators, and an auto-hiding top tab bar (both DRM and EFI text backends).
+  - Single master `excon` retains unified VT ownership, idle timer, screensaver, and password lock across all tabs while spawning additional tab shells via the pre-`NO_NEW_PRIVS` frozen-shell helper so `sudo`/`su` keep working.
 - **Bounded scrollback & safe clipboard:**
   - Compact styled primary scrollback ring capped at `10,000` rows or `16 MiB` (`~0.68 MiB` for 10,000 styled UTF-8 rows), incremental UTF-8 search (`/`), keyboard and mouse selection, multiline paste confirmation, Trojan Source/bidi/control-byte stripping, and session-local clipboard scrubbed on exit.
 - **Defense-in-depth security posture:**
@@ -65,7 +68,7 @@ excon --run codex -p zaguanai
 excon --run vim README.md
 ```
 
-Everything after `--run` is passed verbatim to the command (so flags like `-p` or `--help` go directly to the app). You can also combine flags before `--run`, e.g. `excon --check --run codex` or `excon --profile --run codex`.
+Everything after `--run` is passed verbatim to the command (so flags like `-p` or `--help` go directly to the app). You can also combine flags before `--run`, e.g. `excon --check --run codex`, `excon --profile --run codex`, or `excon --fallback --run codex` (which `exec`s the command directly with no extra `excon` process when invoked over SSH, inside Kitty, or inside an existing `excon` session).
 
 `excon --check` validates configuration, DRM vs. text backend detection, XKB layout (auto-detected from `/etc/vconsole.conf`), font loading, terminfo, login shell (or `--run` command), and active `seat0` VT ownership without claiming any devices.
 
@@ -87,6 +90,7 @@ repeat_delay_ms=400
 repeat_hz=28
 copy_key=c
 paste_key=v
+tab_bar=auto                             # auto (show on 2+ tabs), always, or never
 screensaver=exconsaver --palette prism   # optional idle screensaver overlay command
 screensaver_timeout=5m                   # off/0, or 5s..24h (e.g. 45s, 5m, 1m30s)
 screensaver_lock=true                    # lock on idle timeout (PAM unlock via exconsaver)
@@ -119,6 +123,11 @@ infocmp excon
 | `Space` (in scrollback) | Start/cancel keyboard selection (extend with arrows / `PgUp` / `PgDn`) |
 | Mouse drag / wheel | Select text (hold `Shift` to bypass app mouse mode) / scroll history |
 | `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy to session-local clipboard / paste (multiline pastes ask confirmation) |
+| `Ctrl+Shift+T` | Open a new tab in the current working directory (same login session, up to 16 tabs) |
+| `Ctrl+Shift+Left` / `Ctrl+Shift+Right` | Switch to previous / next tab (wraps around) |
+| `Ctrl+Shift+1` .. `Ctrl+Shift+9` | Jump directly to tab 1..9 |
+| `Ctrl+Shift+W` | Close active tab (`Enter` confirms, `Esc` cancels; exiting the shell closes immediately) |
+| Tab bar click / wheel | Click a tab to switch, click `+` to open a new tab, or scroll wheel on the tab bar |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom DRM font size up / down / reset |
 | `Ctrl+Alt+L` *(configurable via `lock_key`)* | Lock screen immediately with password unlock (`exconsaver --lock`); blocks VT switching until unlocked |
 

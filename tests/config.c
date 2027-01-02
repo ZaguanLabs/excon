@@ -39,7 +39,9 @@ int main(void)
         "lock_key=ctrl+bogus\n",
         "screensaver_lock_delay=86401s\n",
         "screensaver_lock_delay=1m30\n",
-        "screensaver_lock_delay=bad\n"};
+        "screensaver_lock_delay=bad\n",
+        "tab_bar=top\n",
+        "tab_bar=1\n"};
     for (size_t i = 0; i < sizeof tests / sizeof *tests; i++) {
         CHECK(mc_config_read(&config, true));
         CHECK(!config.from_file);
@@ -74,7 +76,25 @@ int main(void)
         CHECK(mc_config_parse(&config, name));
         CHECK(config.screensaver_timeout == durations[i].expected);
     }
-    /* Verify lock_key, screensaver_lock, and screensaver_lock_delay defaults & parsing. */
+    /* Verify lock_key, screensaver_lock, screensaver_lock_delay, and tab_bar defaults & parsing. */
+    CHECK(mc_config_read(&config, true));
+    CHECK(config.tab_bar == MC_TAB_BAR_AUTO);
+    const struct {
+        const char *line;
+        int expected;
+    } tab_bars[] = {
+        {"tab_bar=auto\n", MC_TAB_BAR_AUTO},
+        {"tab_bar=always\n", MC_TAB_BAR_ALWAYS},
+        {"tab_bar=never\n", MC_TAB_BAR_NEVER},
+    };
+    for (size_t i = 0; i < sizeof tab_bars / sizeof *tab_bars; i++) {
+        CHECK(mc_config_read(&config, true));
+        CHECK(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0);
+        size_t n = strlen(tab_bars[i].line);
+        CHECK(write(fd, tab_bars[i].line, n) == (ssize_t)n);
+        CHECK(mc_config_parse(&config, name));
+        CHECK((int)config.tab_bar == tab_bars[i].expected);
+    }
     CHECK(mc_config_read(&config, true));
     CHECK(config.screensaver_lock && config.screensaver_lock_delay == 0 &&
           config.lock_mods == (4u | 2u) && config.lock_sym == 'l' &&

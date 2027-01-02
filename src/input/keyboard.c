@@ -432,6 +432,8 @@ bool mc_input_event(struct mc_input *in, unsigned device, unsigned code, enum mc
     }
     if (local && action != MC_REPEAT)
         return true;
+    if (!in->term)
+        return true;
 
     unsigned flags = mc_term_flags(in->term);
     if (action == MC_RELEASE && !(flags & MC_EVENTS))
@@ -575,10 +577,15 @@ bool mc_input_vt_switch(struct mc_input *in, unsigned device, unsigned code)
 
 void mc_input_set_term(struct mc_input *in, struct mc_term *term)
 {
-    if (!in || !term)
+    if (!in)
         return;
     in->term = term;
     reset_compose(in);
+}
+
+struct mc_term *mc_input_term(const struct mc_input *in)
+{
+    return in ? in->term : NULL;
 }
 
 void mc_input_set_locked(struct mc_input *in, bool locked)

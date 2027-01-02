@@ -73,10 +73,12 @@ units. To opt in on **tty2** only:
   [[ -r /usr/share/excon/tty2-login-hook.zsh ]] && source /usr/share/excon/tty2-login-hook.zsh
   ```
 
-The hook checks that the shell is interactive, unprivileged, not over SSH, not
-already inside Excon/tmux/screen, on exact `/dev/tty2`, and that
-`excon` exists in `PATH`. If startup fails or the binary is removed, it
-falls back once to your normal login shell without looping.
+The hook checks that the shell is interactive, unprivileged, not over SSH
+(`SSH_CONNECTION`/`SSH_TTY`/`SSH_CLIENT`), not inside Kitty
+(`TERM=*kitty*`/`KITTY_WINDOW_ID`), not already inside Excon/tmux/screen, on
+exact `/dev/tty2`, and that `excon` exists in `PATH`. If startup fails or the
+binary is removed, it falls back once to your normal login shell without
+looping.
 
 ## Rollback procedure
 
@@ -114,5 +116,5 @@ the kernel default keyboard mode and `VT_AUTO`, and `PR_SET_PDEATHSIG` sends
   the 16-colour VT text backend (`backend=text`), where runtime font zoom and
   24-bit colour are unavailable, while full XKB input, Kitty keyboard protocol
   and local scrollback remain active.
-- Remote clipboard (OSC 52), inline images (Sixel / Kitty graphics), tabs and
-  splits are intentionally out of scope for 1.0.
+- Remote clipboard (OSC 52), inline images (Sixel / Kitty graphics), and
+  splits are intentionally out of scope.

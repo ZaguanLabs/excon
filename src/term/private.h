@@ -25,14 +25,18 @@ struct mc_term {
     struct mc_modes modes[2];
     int rows, cols, resize_row;
     bool alternate, sync, application_cursor, failed;
-    bool searching, search_miss, cursor, mouse, selecting, dragging, confirm, multi, too_long;
+    bool searching, search_miss, cursor, mouse, selecting, dragging, confirm, too_long;
     int zoom;
     char copy_key, paste_key;
     uint64_t search_origin;
     struct mc_point anchor, tip;
-    char *clip;
-    size_t clip_len, clip_cap;
+    struct mc_clipboard own_clip;
+    struct mc_clipboard *clip;
     char query[MC_MAX_QUERY + 1];
+    char title_raw[256];
+    size_t title_raw_len;
+    char title[MC_MAX_TITLE];
+    bool title_dirty;
     unsigned osc_bytes;
     bool osc_query;
     uint64_t dirty_rows[4];
@@ -46,4 +50,7 @@ struct mc_term {
 
 bool mc_capture_row(struct mc_term *t, int row);
 bool mc_view_key(struct mc_term *t, const struct mc_key *key);
+bool mc_safe_cp(uint32_t ch);
+size_t mc_utf8_encode(uint32_t ch, uint8_t out[4]);
+int mc_utf8_decode(const uint8_t *p, size_t len, uint32_t *out);
 #endif

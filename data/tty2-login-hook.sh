@@ -7,9 +7,13 @@ case $- in
     *) return 0 ;;
 esac
 
-# Require an unprivileged, non-SSH, non-nested login on exact virtual terminal tty2.
+# Require an unprivileged, non-SSH, non-Kitty, non-nested login on exact virtual terminal tty2.
 [ "$(id -u)" -ne 0 ] || return 0
-[ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ] || return 0
+[ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ] && [ -z "${SSH_CLIENT:-}" ] || return 0
+case "${TERM:-}" in
+    *kitty*) return 0 ;;
+esac
+[ -z "${KITTY_WINDOW_ID:-}" ] || return 0
 [ -z "${EXCON:-}" ] && [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ] || return 0
 [ -z "${EXCON_AUTOSTARTED:-}" ] || return 0
 [ "$(tty 2>/dev/null)" = "/dev/tty2" ] || return 0

@@ -1,4 +1,4 @@
-.TH EXCON 5 "January 2027" "Excon 1.2.0" "File Formats"
+.TH EXCON 5 "January 2027" "Excon 1.3.0" "File Formats"
 .SH NAME
 excon \- configuration file for excon
 .SH SYNOPSIS
@@ -126,6 +126,19 @@ Must differ from
 Default:
 .BR v .
 .TP
+.B tab_bar=\fRauto|always|never\fP
+Controls visibility of the top tab bar.
+.B auto
+(default) hides the bar when only one tab is open and shows it automatically
+once two or more tabs are open;
+.B always
+keeps the bar visible even with a single tab;
+.B never
+hides the bar while keeping tab keyboard shortcuts active.
+Tabs are disabled in
+.B \-\-run
+mode.
+.TP
 .B screensaver=\fIcommand\fP [\fIargs\fP...]
 Optional command launched automatically in an isolated overlay terminal after
 .B screensaver_timeout
@@ -242,6 +255,7 @@ repeat_delay_ms=400
 repeat_hz=28
 copy_key=c
 paste_key=v
+tab_bar=auto
 screensaver=exconsaver --palette prism
 screensaver_timeout=5m
 screensaver_lock=true

@@ -46,18 +46,29 @@ struct mc_history *mc_term_history(struct mc_term *term);
 bool mc_term_cell(const struct mc_term *term, int row, int col, struct mc_cell *out);
 bool mc_term_row(const struct mc_term *term, int row, char *out, size_t len, bool *continuation);
 
-enum { MC_MAX_COLS = 512, MC_MAX_ROWS = 256, MC_CLIPBOARD = 65536 };
+enum { MC_MAX_COLS = 512, MC_MAX_ROWS = 256, MC_CLIPBOARD = 65536, MC_MAX_TITLE = 128 };
+struct mc_clipboard {
+    char *data;
+    size_t len, cap;
+    bool multi;
+};
 struct mc_frame {
     int rows, cols, cursor_row, cursor_col;
     bool cursor;
     struct mc_cell *cells;
 };
+void mc_clipboard_free(struct mc_clipboard *clip);
+void mc_term_set_clipboard(struct mc_term *t, struct mc_clipboard *clip);
 bool mc_term_frame(struct mc_term *t, struct mc_frame *frame);
+void mc_term_invalidate(struct mc_term *t);
 void mc_frame_free(struct mc_frame *frame);
 bool mc_term_focus(struct mc_term *t, bool active);
 void mc_term_pointer(struct mc_term *t, int row, int col, int button, bool pressed, unsigned mods);
+bool mc_term_dragging(const struct mc_term *t);
 bool mc_term_local(const struct mc_term *t, unsigned mods, uint32_t sym);
 void mc_term_shortcuts(struct mc_term *t, char copy, char paste);
 int mc_term_zoom(struct mc_term *t);
 bool mc_term_limits(struct mc_term *t, size_t lines, size_t bytes);
+const char *mc_term_title(const struct mc_term *t);
+bool mc_term_take_title_dirty(struct mc_term *t);
 #endif

@@ -40,6 +40,10 @@ def test_excon_cli(binary, terminfo_dir):
     if r.returncode != 2 or "Usage: excon" not in r.stdout:
         raise RuntimeError(r)
 
+    r = run_cli(binary, ["--fallback"])
+    if r.returncode != 2 or "Usage: excon" not in r.stdout:
+        raise RuntimeError(r)
+
     with tempfile.TemporaryDirectory(prefix="mc-cli-") as tmp:
         xdg = Path(tmp) / "xdg"
         (xdg / "excon").mkdir(parents=True)
@@ -163,6 +167,49 @@ def test_excon_cli(binary, terminfo_dir):
         if r.returncode != 1 or "lock_key conflicts with copy_key" not in r.stderr:
             raise RuntimeError(r)
 
+        # Tab bar config reporting in --check and disabled tabs in --run mode.
+        (xdg / "excon/config").write_text("backend=text\ntab_bar=always\n")
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Tabs OK (max=16, bar=always)" not in r.stdout:
+            raise RuntimeError(r)
+
+        (xdg / "excon/config").write_text("backend=text\ntab_bar=never\n")
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Tabs OK (max=16, bar=never)" not in r.stdout:
+            raise RuntimeError(r)
+
+        (xdg / "excon/config").write_text("backend=text\ntab_bar=invalid\n")
+        r = run_cli(binary, ["--check"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Invalid configuration on line 2" not in r.stderr:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--check", "--defaults", "--run", "/bin/true"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg)})
+        if r.returncode != 1 or "Tabs OK" in r.stdout:
+            raise RuntimeError(r)
+
+        # --fallback --run execs directly over SSH/Kitty/non-VT with no extra excon process.
+        r = run_cli(binary, ["--check", "--defaults", "--fallback", "--run", "/bin/true"],
+                    env={"TERMINFO": terminfo_dir, "XDG_CONFIG_HOME": str(xdg),
+                         "TERM": "xterm-kitty", "SSH_CONNECTION": "1 2 3 4"})
+        if r.returncode != 0 or "Passthrough yes (direct exec)" not in r.stdout:
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--fallback", "--run", "sh", "-c",
+                             'printf "%s:%s:%s" "$TERM" "$1" "$2"; exit 37',
+                             "_", "--flag", "hello"],
+                    env={"TERM": "xterm-kitty", "SSH_CONNECTION": "1 2 3 4"})
+        if r.returncode != 37 or r.stdout != "xterm-kitty:--flag:hello":
+            raise RuntimeError(r)
+
+        r = run_cli(binary, ["--fallback", "--run", "/nonexistent-excon-cmd"],
+                    env={"SSH_CLIENT": "1 2 3"})
+        if r.returncode != 1 or "command lookup" not in r.stderr:
+            raise RuntimeError(r)
+
 
 def make_exec(path, body):
     path.write_text("#!/bin/sh\n" + body + "\n")
@@ -214,10 +261,13 @@ def test_hook(shell_cmd, hook_path):
         if res.returncode != 0 or calls != 0:
             raise RuntimeError((shell_cmd, "tty1 skip", res, calls))
 
-        # 4. SSH, nested EXCON, TMUX, non-interactive, and missing binary skip cleanly.
+        # 4. SSH, Kitty, nested EXCON, TMUX, non-interactive, and missing binary skip cleanly.
         for label, kwargs in [
             ("ssh", {"extra_env": {"SSH_TTY": "/dev/pts/0"}}),
             ("ssh_conn", {"extra_env": {"SSH_CONNECTION": "1 2 3 4"}}),
+            ("ssh_client", {"extra_env": {"SSH_CLIENT": "1 2 3"}}),
+            ("kitty_term", {"extra_env": {"TERM": "xterm-kitty"}}),
+            ("kitty_win", {"extra_env": {"KITTY_WINDOW_ID": "1"}}),
             ("nested", {"extra_env": {"EXCON": "1"}}),
             ("tmux", {"extra_env": {"TMUX": "/tmp/tmux,1,0"}}),
             ("non_interactive", {"extra_env": {}, "interactive": False}),

@@ -15,6 +15,7 @@ struct mc_input *mc_input_new_variant(struct mc_term *term, const char *layout, 
                                       mc_switch_vt request, void *ctx);
 void mc_input_free(struct mc_input *input);
 void mc_input_set_term(struct mc_input *input, struct mc_term *term);
+struct mc_term *mc_input_term(const struct mc_input *input);
 void mc_input_set_locked(struct mc_input *input, bool locked);
 bool mc_input_match_key(const struct mc_input *input, unsigned code, unsigned live_mods,
                         unsigned want_mods, uint32_t want_sym);

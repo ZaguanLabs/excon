@@ -41,6 +41,8 @@ if have_display
 endif
 
 test('viewport, selection and paste', executable('view', 'view.c', dependencies: core))
+test('tabs, shared clipboard, OSC titles and helper', executable('tabs', 'tabs.c',
+     dependencies: [core, fontdeps, cc.find_library('util')], link_with: [renderer, pattern]))
 test('console and damaged pixels', executable('render', 'render.c',
      dependencies: [core, fontdeps], link_with: [renderer, pattern]))
 

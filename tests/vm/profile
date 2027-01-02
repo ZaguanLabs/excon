@@ -16,4 +16,10 @@ p() {
 l() { seq 1 500 | less; touch /run/result/less; }
 v() { vim -Nu NONE -i NONE -n; touch /run/result/vim; }
 j() { sleep 120; touch /run/result/job; }
+a() { mkdir -p /tmp/tabcwd && cd /tmp/tabcwd && touch /run/result/tab1_ready; }
+b() {
+    nnp=$(awk '/^NoNewPrivs:/{print $2}' /proc/self/status)
+    printf '%s:%s:%s:%s' "$TERM" "$EXCON" "$nnp" "$(pwd -P)" >/run/result/tab2_out
+}
+c() { touch /run/result/tab1_back; }
 touch /run/result/shell

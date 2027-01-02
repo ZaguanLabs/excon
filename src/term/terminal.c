@@ -31,6 +31,42 @@ static int on_damage(VTermRect rect, void *data)
     return 1;
 }
 
+static void commit_title(struct mc_term *t)
+{
+    char clean[MC_MAX_TITLE];
+    size_t out = 0;
+    const uint8_t *p = (const uint8_t *)t->title_raw;
+    const uint8_t *end = p + t->title_raw_len;
+    bool lead = true;
+    while (p < end) {
+        uint32_t cp = 0;
+        int n = mc_utf8_decode(p, (size_t)(end - p), &cp);
+        if (n <= 0) {
+            p++;
+            continue;
+        }
+        p += n;
+        if (!mc_safe_cp(cp))
+            continue;
+        if (lead && cp == ' ')
+            continue;
+        lead = false;
+        uint8_t enc[4];
+        size_t en = mc_utf8_encode(cp, enc);
+        if (out + en >= sizeof clean)
+            break;
+        memcpy(clean + out, enc, en);
+        out += en;
+    }
+    while (out > 0 && clean[out - 1] == ' ')
+        out--;
+    clean[out] = '\0';
+    if (strcmp(t->title, clean) != 0) {
+        memcpy(t->title, clean, out + 1);
+        t->title_dirty = true;
+    }
+}
+
 static int property(VTermProp prop, VTermValue *value, void *data)
 {
     struct mc_term *t = data;
@@ -43,6 +79,21 @@ static int property(VTermProp prop, VTermValue *value, void *data)
         t->cursor = value->boolean;
     if (prop == VTERM_PROP_MOUSE)
         t->mouse = value->number != VTERM_PROP_MOUSE_NONE;
+    if (prop == VTERM_PROP_TITLE) {
+        VTermStringFragment f = value->string;
+        if (f.initial)
+            t->title_raw_len = 0;
+        if (f.str && f.len && t->title_raw_len < sizeof t->title_raw - 1) {
+            size_t avail = sizeof t->title_raw - 1 - t->title_raw_len;
+            size_t take = f.len < avail ? f.len : avail;
+            memcpy(t->title_raw + t->title_raw_len, f.str, take);
+            t->title_raw_len += take;
+        }
+        if (f.final) {
+            commit_title(t);
+            t->title_raw_len = 0;
+        }
+    }
     return 1;
 }
 
@@ -65,8 +116,14 @@ static void reset(int hard, void *data)
     t->sync = t->application_cursor = false;
     t->alternate = t->mouse = t->confirm = false;
     t->dirty_all = true;
-    if (hard)
+    if (hard) {
         clear_history(t);
+        if (t->title[0]) {
+            t->title[0] = '\0';
+            t->title_dirty = true;
+        }
+        t->title_raw_len = 0;
+    }
 }
 
 /* This callback runs before the engine moves either cells or wrap flags. */
@@ -264,6 +321,7 @@ struct mc_term *mc_term_new(int rows, int cols, mc_sink sink, void *context)
     t->cols = cols;
     t->resize_row = -1;
     t->cursor = true;
+    t->clip = &t->own_clip;
     mc_term_shortcuts(t, 'c', 'v');
     t->sink = sink;
     t->context = context;
@@ -286,10 +344,7 @@ void mc_term_free(struct mc_term *t)
             }
         }
         mc_history_destroy(&t->history);
-        if (t->clip) {
-            explicit_bzero(t->clip, t->clip_cap);
-            free(t->clip);
-        }
+        mc_clipboard_free(&t->own_clip);
         explicit_bzero(t, sizeof *t);
         free(t);
     }
@@ -472,6 +527,17 @@ bool mc_term_sync(const struct mc_term *t)
 struct mc_history *mc_term_history(struct mc_term *t)
 {
     return &t->history;
+}
+const char *mc_term_title(const struct mc_term *t)
+{
+    return t ? t->title : "";
+}
+bool mc_term_take_title_dirty(struct mc_term *t)
+{
+    if (!t || !t->title_dirty)
+        return false;
+    t->title_dirty = false;
+    return true;
 }
 
 bool mc_term_row(const struct mc_term *t, int row, char *out, size_t len, bool *continuation)

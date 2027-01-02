@@ -39,6 +39,9 @@
 #copy_key=c
 #paste_key=v
 
+# Top tab bar visibility: auto (default: hidden with 1 tab, shown with 2+), always, or never
+#tab_bar=auto
+
 # Optional idle screensaver command (executed directly, no shell) and timeout.
 # Launches in an isolated overlay after the configured idle period without
 # keyboard or mouse input; any key or mouse movement restores your session.

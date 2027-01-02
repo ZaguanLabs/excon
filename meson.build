@@ -1,4 +1,4 @@
-project('excon', 'c', version: '1.2.0', meson_version: '>=1.3.0',
+project('excon', 'c', version: '1.3.0', meson_version: '>=1.3.0',
         default_options: ['c_std=c17', 'warning_level=3', 'werror=true', 'b_pie=true'])
 
 cc = meson.get_compiler('c')
@@ -54,8 +54,9 @@ executable('excon-probe', 'tools/probe.c', dependencies: ncurses, install: true)
 inc = include_directories('src')
 utf8 = dependency('libutf8proc')
 core_lib = static_library('excon-core',
-    'src/term/terminal.c', 'src/term/view.c', 'src/term/keyboard.c', 'src/history/history.c',
-    'src/input/keyboard.c', include_directories: inc, dependencies: [vterm, xkb])
+    'src/term/terminal.c', 'src/term/view.c', 'src/term/tabbar.c', 'src/term/keyboard.c',
+    'src/history/history.c', 'src/input/keyboard.c', include_directories: inc,
+    dependencies: [vterm, xkb, utf8])
 core = declare_dependency(link_with: core_lib, include_directories: inc, dependencies: xkb)
 executable('excon-demo', 'tools/demo.c', dependencies: core)
 pattern = static_library('pattern', 'src/display/pattern.c', include_directories: inc)

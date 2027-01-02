@@ -3,6 +3,7 @@
 #include <linux/input.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 _Static_assert((int)MC_PANEL_DEVICES == (int)MC_INPUT_SLOTS, "input slot counts must match");
 
@@ -71,6 +72,47 @@ static bool key(struct mc_devices *d, struct libinput_event *e, const struct mc_
             d->woke = true;
         return mc_input_absorb(d->input, slot, code, down ? MC_PRESS : MC_RELEASE);
     }
+    if (!d->locked && d->close_confirm) {
+        d->repeat = 0;
+        if (down && d->on_tab) {
+            if (code == KEY_ENTER || code == KEY_KPENTER)
+                d->on_tab(d->tab_ctx, MC_TAB_CLOSE_CONFIRM, 0);
+            else if (code == KEY_ESC)
+                d->on_tab(d->tab_ctx, MC_TAB_CLOSE_CANCEL, 0);
+        }
+        return mc_input_absorb(d->input, slot, code, down ? MC_PRESS : MC_RELEASE);
+    }
+    if (down && !d->locked && d->tabs_enabled && d->on_tab && mods == (MC_CTRL | MC_SHIFT)) {
+        if (mc_input_match_key(d->input, code, mods, MC_CTRL | MC_SHIFT, XKB_KEY_Left)) {
+            d->repeat = 0;
+            d->on_tab(d->tab_ctx, MC_TAB_PREV, 0);
+            return mc_input_absorb(d->input, slot, code, MC_PRESS);
+        }
+        if (mc_input_match_key(d->input, code, mods, MC_CTRL | MC_SHIFT, XKB_KEY_Right)) {
+            d->repeat = 0;
+            d->on_tab(d->tab_ctx, MC_TAB_NEXT, 0);
+            return mc_input_absorb(d->input, slot, code, MC_PRESS);
+        }
+        if (cfg->copy != 't' && cfg->paste != 't' &&
+            mc_input_match_key(d->input, code, mods, MC_CTRL | MC_SHIFT, 't')) {
+            d->repeat = 0;
+            d->on_tab(d->tab_ctx, MC_TAB_NEW, 0);
+            return mc_input_absorb(d->input, slot, code, MC_PRESS);
+        }
+        if (cfg->copy != 'w' && cfg->paste != 'w' &&
+            mc_input_match_key(d->input, code, mods, MC_CTRL | MC_SHIFT, 'w')) {
+            d->repeat = 0;
+            d->on_tab(d->tab_ctx, MC_TAB_CLOSE_REQ, 0);
+            return mc_input_absorb(d->input, slot, code, MC_PRESS);
+        }
+        for (int i = 0; i < 9; i++) {
+            if (mc_input_match_key(d->input, code, mods, MC_CTRL | MC_SHIFT, (uint32_t)('1' + i))) {
+                d->repeat = 0;
+                d->on_tab(d->tab_ctx, MC_TAB_GOTO, i);
+                return mc_input_absorb(d->input, slot, code, MC_PRESS);
+            }
+        }
+    }
     if (down && mc_input_repeats(d->input, code)) {
         d->slot = slot;
         d->code = code;
@@ -91,6 +133,8 @@ static double bounded(double x, int max)
 static void pointer(struct mc_devices *d, struct mc_term *t, struct libinput_event *e, int rows,
                     int cols)
 {
+    if (!t)
+        return;
     struct libinput_event_pointer *p = libinput_event_get_pointer_event(e);
     unsigned mods = mc_input_mods(d->input);
     if (d->screensaver && !d->locked) {
@@ -148,6 +192,8 @@ static void pointer(struct mc_devices *d, struct mc_term *t, struct libinput_eve
     }
     d->activity = true;
     d->pointer = true;
+    if (d->close_confirm)
+        return;
     switch (libinput_event_get_type(e)) {
     case LIBINPUT_EVENT_POINTER_MOTION: {
         double cw = d->cell_w > 0 ? d->cell_w : 9.0;
@@ -158,16 +204,28 @@ static void pointer(struct mc_devices *d, struct mc_term *t, struct libinput_eve
             break;
         d->x = bounded(d->x + dx / cw, cols);
         d->y = bounded(d->y + dy / ch, rows);
-        mc_term_pointer(t, (int)d->y, (int)d->x, 0, false, mods);
+        int py = (int)d->y;
+        if (d->top_rows > 0 && py < d->top_rows && !mc_term_dragging(t))
+            break;
+        int trow = py >= d->top_rows ? py - d->top_rows : 0;
+        mc_term_pointer(t, trow, (int)d->x, 0, false, mods);
         break;
     }
     case LIBINPUT_EVENT_POINTER_BUTTON: {
         unsigned code = libinput_event_pointer_get_button(p);
         int button = code == BTN_LEFT ? 1 : code == BTN_MIDDLE ? 2 : code == BTN_RIGHT ? 3 : 0;
-        if (button)
-            mc_term_pointer(
-                t, (int)d->y, (int)d->x, button,
-                libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED, mods);
+        bool pressed =
+            libinput_event_pointer_get_button_state(p) == LIBINPUT_BUTTON_STATE_PRESSED;
+        int py = (int)d->y;
+        if (d->top_rows > 0 && py < d->top_rows && !mc_term_dragging(t)) {
+            if (button == 1 && pressed && d->on_tab)
+                d->on_tab(d->tab_ctx, MC_TAB_BAR_CLICK, (int)d->x);
+            break;
+        }
+        if (button) {
+            int trow = py >= d->top_rows ? py - d->top_rows : 0;
+            mc_term_pointer(t, trow, (int)d->x, button, pressed, mods);
+        }
         break;
     }
     default: {
@@ -186,11 +244,18 @@ static void pointer(struct mc_devices *d, struct mc_term *t, struct libinput_eve
             d->scroll = 16.0;
         else if (d->scroll < -16.0)
             d->scroll = -16.0;
+        int py = (int)d->y;
         for (int i = 0; i < 16 && (d->scroll >= 1 || d->scroll <= -1); i++) {
             int button = d->scroll > 0 ? 5 : 4;
             d->scroll += button == 4 ? 1 : -1;
-            mc_term_pointer(t, (int)d->y, (int)d->x, button, true, mods);
-            mc_term_pointer(t, (int)d->y, (int)d->x, button, false, mods);
+            if (d->top_rows > 0 && py < d->top_rows && !mc_term_dragging(t)) {
+                if (d->on_tab)
+                    d->on_tab(d->tab_ctx, button == 4 ? MC_TAB_PREV : MC_TAB_NEXT, 0);
+            } else {
+                int trow = py >= d->top_rows ? py - d->top_rows : 0;
+                mc_term_pointer(t, trow, (int)d->x, button, true, mods);
+                mc_term_pointer(t, trow, (int)d->x, button, false, mods);
+            }
         }
     }
     }
@@ -205,19 +270,23 @@ bool mc_devices_read(struct mc_devices *d, struct mc_term *t, const struct mc_co
     struct libinput_event *e;
     while ((e = libinput_get_event(in))) {
         bool ok = true;
-        switch (libinput_event_get_type(e)) {
-        case LIBINPUT_EVENT_KEYBOARD_KEY:
-            ok = key(d, e, cfg, now);
-            break;
-        case LIBINPUT_EVENT_POINTER_MOTION:
-        case LIBINPUT_EVENT_POINTER_BUTTON:
-        case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
-        case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
-        case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS:
-            pointer(d, t, e, rows, cols);
-            break;
-        default:
-            break;
+        if (mc_input_term(d->input)) {
+            switch (libinput_event_get_type(e)) {
+            case LIBINPUT_EVENT_KEYBOARD_KEY:
+                ok = key(d, e, cfg, now);
+                break;
+            case LIBINPUT_EVENT_POINTER_MOTION:
+            case LIBINPUT_EVENT_POINTER_BUTTON:
+            case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL:
+            case LIBINPUT_EVENT_POINTER_SCROLL_FINGER:
+            case LIBINPUT_EVENT_POINTER_SCROLL_CONTINUOUS: {
+                struct mc_term *cur = mc_input_term(d->input);
+                pointer(d, cur ? cur : t, e, rows, cols);
+                break;
+            }
+            default:
+                break;
+            }
         }
         libinput_event_destroy(e);
         if (!ok)
@@ -257,6 +326,7 @@ bool mc_devices_stop(struct mc_devices *d)
     d->lock_req = false;
     d->activity = false;
     d->woke = false;
+    d->close_confirm = false;
     bool ok = mc_panel_stop(&d->panel);
     return (!d->input || mc_input_reset(d->input)) && ok;
 }

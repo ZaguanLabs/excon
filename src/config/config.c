@@ -230,6 +230,17 @@ static bool value(struct mc_config *c, const char *key, const char *val)
             return false;
         return true;
     }
+    if (!strcmp(key, "tab_bar")) {
+        if (!strcmp(val, "auto"))
+            c->tab_bar = MC_TAB_BAR_AUTO;
+        else if (!strcmp(val, "always"))
+            c->tab_bar = MC_TAB_BAR_ALWAYS;
+        else if (!strcmp(val, "never"))
+            c->tab_bar = MC_TAB_BAR_NEVER;
+        else
+            return false;
+        return true;
+    }
     if (!strcmp(key, "layout") || !strcmp(key, "variant")) {
         char *dst = *key == 'l' ? c->layout : c->variant;
         if (!ident(val, sizeof c->layout))

@@ -159,6 +159,21 @@ def interactive(work, vm):
                 keys(f, "g")
                 keys(f, "ret")
                 keys(f, "ctrl", "c")
+            elif step == "TAB_PREP":
+                keys(f, "a")
+                keys(f, "ret")
+            elif step == "TAB_OPEN":
+                keys(f, "ctrl", "shift", "t")
+            elif step == "TAB_RUN":
+                keys(f, "b")
+                keys(f, "ret")
+            elif step == "TAB_SWITCH":
+                keys(f, "ctrl", "shift", "left")
+                keys(f, "c")
+                keys(f, "ret")
+            elif step == "TAB_CLOSE":
+                keys(f, "ctrl", "shift", "right")
+                keys(f, "ctrl", "d")
             elif step == "EXIT":
                 keys(f, "ctrl", "d")
                 f.close()

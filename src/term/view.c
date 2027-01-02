@@ -35,7 +35,7 @@ struct style {
 
 static const struct style DEF_STYLE = {.fg = {221, 221, 221}, .bg = {17, 17, 17}, .attr = 0};
 
-static size_t utf8_encode(uint32_t ch, uint8_t out[4])
+size_t mc_utf8_encode(uint32_t ch, uint8_t out[4])
 {
     if (ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff))
         ch = 0xfffd;
@@ -61,7 +61,7 @@ static size_t utf8_encode(uint32_t ch, uint8_t out[4])
     return 4;
 }
 
-static int utf8_decode(const uint8_t *p, size_t len, uint32_t *out)
+int mc_utf8_decode(const uint8_t *p, size_t len, uint32_t *out)
 {
     if (!len)
         return 0;
@@ -194,7 +194,7 @@ bool mc_capture_row(struct mc_term *t, int row)
                 if (v->chars[0] < 0x80)
                     text[n++] = (char)v->chars[0];
                 else
-                    n += utf8_encode(v->chars[0], (uint8_t *)text + n);
+                    n += mc_utf8_encode(v->chars[0], (uint8_t *)text + n);
                 last = n;
                 plain_run++;
                 continue;
@@ -203,7 +203,7 @@ bool mc_capture_row(struct mc_term *t, int row)
             flush_plain_run(extra, &used, &plain_run);
             int k = 0;
             for (; k < 6 && v->chars[k]; k++)
-                n += utf8_encode(v->chars[k], (uint8_t *)text + n);
+                n += mc_utf8_encode(v->chars[k], (uint8_t *)text + n);
             last = n;
             extra[used++] =
                 (unsigned char)(k == 1 ? OP_WIDE : (v->width == 2 ? OP_COMB2 : OP_COMB1) + k);
@@ -287,7 +287,7 @@ static MC_VIEW_HOT bool load_row_live(struct mc_term *t, int row, struct mc_cell
 
 static bool next_cp(const uint8_t **p, const uint8_t *end, uint32_t *out)
 {
-    int n = utf8_decode(*p, (size_t)(end - *p), out);
+    int n = mc_utf8_decode(*p, (size_t)(end - *p), out);
     if (n <= 0)
         return false;
     *p += n;
@@ -413,7 +413,7 @@ static void ordered(struct mc_term *t, struct mc_point *a, struct mc_point *b)
     *b = reverse ? t->anchor : t->tip;
 }
 
-static bool safe(uint32_t ch)
+bool mc_safe_cp(uint32_t ch)
 {
     return ch >= 32 && !(ch >= 127 && ch < 160) && ch != 0x061c && ch != 0x200e && ch != 0x200f &&
            ch != 0x2028 && ch != 0x2029 && !(ch >= 0x202a && ch <= 0x202e) &&
@@ -421,13 +421,31 @@ static bool safe(uint32_t ch)
            ch <= 0x10ffff && !(ch >= 0xd800 && ch <= 0xdfff);
 }
 
-static bool clip_append(struct mc_term *t, size_t *n, const void *src, size_t add)
+void mc_clipboard_free(struct mc_clipboard *clip)
+{
+    if (!clip)
+        return;
+    if (clip->data) {
+        explicit_bzero(clip->data, clip->cap);
+        free(clip->data);
+    }
+    *clip = (struct mc_clipboard){0};
+}
+
+void mc_term_set_clipboard(struct mc_term *t, struct mc_clipboard *clip)
+{
+    if (!t)
+        return;
+    t->clip = clip ? clip : &t->own_clip;
+}
+
+static bool clip_append(struct mc_clipboard *c, size_t *n, const void *src, size_t add)
 {
     if (add > MC_CLIPBOARD - *n)
         return false;
     size_t need = *n + add + 1;
-    if (need > t->clip_cap) {
-        size_t cap = t->clip_cap ? t->clip_cap * 2 : 256;
+    if (need > c->cap) {
+        size_t cap = c->cap ? c->cap * 2 : 256;
         while (cap < need)
             cap *= 2;
         if (cap > MC_CLIPBOARD + 1)
@@ -435,18 +453,18 @@ static bool clip_append(struct mc_term *t, size_t *n, const void *src, size_t ad
         char *nb = malloc(cap);
         if (!nb)
             return false;
-        if (t->clip) {
+        if (c->data) {
             if (*n)
-                memcpy(nb, t->clip, *n);
-            explicit_bzero(t->clip, t->clip_cap);
-            free(t->clip);
+                memcpy(nb, c->data, *n);
+            explicit_bzero(c->data, c->cap);
+            free(c->data);
         }
-        t->clip = nb;
-        t->clip_cap = cap;
+        c->data = nb;
+        c->cap = cap;
     }
-    memcpy(t->clip + *n, src, add);
+    memcpy(c->data + *n, src, add);
     *n += add;
-    t->clip[*n] = '\0';
+    c->data[*n] = '\0';
     return true;
 }
 
@@ -456,16 +474,17 @@ static bool copy_selection(struct mc_term *t)
     struct mc_point a, b;
     ordered(t, &a, &b);
     size_t n = 0;
-    t->multi = false;
+    struct mc_clipboard *c = t->clip;
+    c->multi = false;
     for (uint64_t row = a.row; row <= b.row; row++) {
         bool cont;
         if (!load_row(t, row, cells, &cont))
             return false;
         if (row > a.row && !cont) {
             char nl = '\n';
-            if (!clip_append(t, &n, &nl, 1))
+            if (!clip_append(c, &n, &nl, 1))
                 return false;
-            t->multi = true;
+            c->multi = true;
         }
         int start = row == a.row ? a.col : 0;
         int end = row == b.row ? b.col : t->cols - 1;
@@ -474,31 +493,32 @@ static bool copy_selection(struct mc_term *t)
         while (end >= start && !cells[end].chars[0])
             end--;
         for (int x = start; x <= end; x++) {
-            struct mc_cell *c = cells + x;
-            if (!c->width)
+            struct mc_cell *cell = cells + x;
+            if (!cell->width)
                 continue;
-            if (!c->chars[0])
-                c->chars[0] = ' ';
-            for (int i = 0; i < 6 && c->chars[i]; i++) {
-                if (!safe(c->chars[i]))
+            if (!cell->chars[0])
+                cell->chars[0] = ' ';
+            for (int i = 0; i < 6 && cell->chars[i]; i++) {
+                if (!mc_safe_cp(cell->chars[i]))
                     continue;
                 uint8_t buf[4];
-                size_t count = utf8_encode(c->chars[i], buf);
-                if (!clip_append(t, &n, buf, count))
+                size_t count = mc_utf8_encode(cell->chars[i], buf);
+                if (!clip_append(c, &n, buf, count))
                     return false;
             }
         }
     }
-    t->clip_len = n;
+    c->len = n;
     return true;
 }
 
 static void paste(struct mc_term *t)
 {
-    if (!t->clip || !t->clip_len)
+    struct mc_clipboard *c = t->clip;
+    if (!c->data || !c->len)
         return;
     vterm_keyboard_start_paste(t->vt);
-    if (!t->failed && !t->sink(t->context, t->clip, t->clip_len))
+    if (!t->failed && !t->sink(t->context, c->data, c->len))
         t->failed = true;
     vterm_keyboard_end_paste(t->vt);
 }
@@ -550,18 +570,20 @@ bool mc_view_key(struct mc_term *t, const struct mc_key *key)
     if (clipboard_key(t, key->mods, sym)) {
         if (key->action != MC_PRESS)
             return true;
+        struct mc_clipboard *c = t->clip;
         if (xkb_keysym_to_lower(sym) == (unsigned)t->copy_key) {
             if (t->selecting) {
                 struct mc_point a, b;
                 ordered(t, &a, &b);
-                t->clip_len = 0;
-                if (t->clip)
-                    explicit_bzero(t->clip, t->clip_cap);
+                c->len = 0;
+                c->multi = false;
+                if (c->data)
+                    explicit_bzero(c->data, c->cap);
                 t->too_long = a.row >= h->first && !copy_selection(t);
                 t->selecting = t->dragging = false;
             }
-        } else if (t->clip_len && !browsing) {
-            if (t->multi)
+        } else if (c->len && !browsing) {
+            if (c->multi)
                 t->confirm = true;
             else
                 paste(t);
@@ -654,6 +676,17 @@ void mc_term_pointer(struct mc_term *t, int row, int col, int button, bool press
         mc_history_page(&t->history, button == 4 ? -3 : 3);
 }
 
+bool mc_term_dragging(const struct mc_term *t)
+{
+    return t && t->dragging;
+}
+
+void mc_term_invalidate(struct mc_term *t)
+{
+    if (t)
+        t->dirty_all = true;
+}
+
 bool mc_term_focus(struct mc_term *t, bool active)
 {
     if (active)
@@ -712,12 +745,12 @@ static void banner(struct mc_term *t, struct mc_cell *dest)
         c.reverse = 1;
         if (rem) {
             uint32_t ch = 0;
-            int n = utf8_decode(p, rem, &ch);
+            int n = mc_utf8_decode(p, rem, &ch);
             if (n <= 0)
                 break;
             p += n;
             rem -= (size_t)n;
-            c.chars[0] = safe(ch) ? ch : '?';
+            c.chars[0] = mc_safe_cp(ch) ? ch : '?';
         }
         dest[x] = c;
     }
